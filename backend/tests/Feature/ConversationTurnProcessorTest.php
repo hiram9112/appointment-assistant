@@ -33,6 +33,7 @@ use Laravel\Ai\Prompts\AgentPrompt;
 use Laravel\Ai\Responses\Data\ToolCall;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class ConversationTurnProcessorTest extends TestCase
@@ -193,11 +194,19 @@ class ConversationTurnProcessorTest extends TestCase
         ];
         ConversationAgent::fake(['Answer 0', 'Answer 1', 'Answer 2', 'Answer 3', 'Next 0', 'Next 1', 'Next 2', 'Next 3'])->preventStrayPrompts();
         foreach ($participants as $index => [$business, $channel, $sender]) {
-            $this->turns->inbound($business, $channel, $sender, '1', "Question {$index}");
+            if ($channel === 'whatsapp') {
+                WhatsAppText::accept($business, $sender, '1', "Question {$index}");
+            } else {
+                $this->turns->inbound($business, $channel, $sender, '1', "Question {$index}");
+            }
             $this->processor->processNext($business, $channel, $sender);
         }
         foreach ($participants as $index => [$business, $channel, $sender]) {
-            $this->turns->inbound($business, $channel, $sender, '2', "Follow-up {$index}");
+            if ($channel === 'whatsapp') {
+                WhatsAppText::accept($business, $sender, '2', "Follow-up {$index}");
+            } else {
+                $this->turns->inbound($business, $channel, $sender, '2', "Follow-up {$index}");
+            }
             $this->processor->processNext($business, $channel, $sender);
             ConversationAgent::assertPrompted(fn (AgentPrompt $prompt): bool => $prompt->prompt === "Follow-up {$index}"
                 && $this->runtimeContext($prompt)['business']['name'] === $business->name

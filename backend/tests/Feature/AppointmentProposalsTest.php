@@ -26,6 +26,7 @@ use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class AppointmentProposalsTest extends TestCase
@@ -53,7 +54,7 @@ class AppointmentProposalsTest extends TestCase
         $this->professional = Professional::factory()->for($this->business)->create(['display_name' => 'Dra. Laura']);
         $this->turns = app(AiTurnCoordinator::class);
         $this->proposals = app(AppointmentProposals::class);
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '1', 'Book an Appointment');
+        WhatsAppText::accept($this->business, 'sender', '1', 'Book an Appointment');
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
     }
 
@@ -234,7 +235,7 @@ class AppointmentProposalsTest extends TestCase
     public function test_postgresql_enforces_active_and_originating_turn_uniqueness_and_retains_history(): void
     {
         $proposal = $this->prepare();
-        $other = $this->turns->inbound($this->business, 'whatsapp', 'sender', '2', 'Another option');
+        $other = WhatsAppText::accept($this->business, 'sender', '2', 'Another option');
         $attributes = $proposal->only(['conversation_id', 'operation', 'payload', 'presentation']);
         $this->assertDatabaseFailure(fn () => AppointmentProposal::query()->create([...$attributes, 'originating_turn_id' => $other->id]), '23505');
         $this->proposals->reject($this->business, $this->claim, $proposal->id);
@@ -245,7 +246,7 @@ class AppointmentProposalsTest extends TestCase
 
     public function test_cross_conversation_origin_prompt_and_confirming_turn_are_rejected(): void
     {
-        $other = $this->turns->inbound($this->business, 'whatsapp', 'other', '1', 'Other Customer');
+        $other = WhatsAppText::accept($this->business, 'other', '1', 'Other Customer');
         $proposal = $this->prepare();
         $this->assertDatabaseFailure(fn () => AppointmentProposal::factory()->create([
             'conversation_id' => $other->inboundMessage->conversation_id,
@@ -272,7 +273,7 @@ class AppointmentProposalsTest extends TestCase
         Carbon::setTestNow(now()->addHours(13));
         $this->assertSame(AppointmentProposalOutcome::ConversationStillCurrent, $this->proposals->invalidateReplacedConversation($this->business, $conversationId));
         $this->assertSame($proposal->id, $this->proposals->active($this->business, $this->claim)->id);
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '3', 'New Conversation');
+        WhatsAppText::accept($this->business, 'sender', '3', 'New Conversation');
         $this->assertSame(AiTurnOutcome::Superseded, $this->proposals->active($this->business, $this->claim));
         $this->assertSame(1, $this->proposals->invalidateReplacedConversation($this->business, $conversationId));
         $this->assertSame(0, $this->proposals->invalidateReplacedConversation($this->business, $conversationId));
@@ -318,7 +319,7 @@ class AppointmentProposalsTest extends TestCase
         $this->proposals->reject($this->business, $this->claim, $rejected->id);
         $before = [$completed->fresh()->getAttributes(), $rejected->fresh()->getAttributes()];
         Carbon::setTestNow(now()->addHours(12));
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', 'new', 'New Conversation');
+        WhatsAppText::accept($this->business, 'sender', 'new', 'New Conversation');
         $this->assertSame(0, $this->proposals->invalidateReplacedConversation($this->business, $completed->conversation_id));
         $this->assertSame($before, [$completed->fresh()->getAttributes(), $rejected->fresh()->getAttributes()]);
         $this->assertDatabaseCount('appointment_proposals', 2);
@@ -412,7 +413,7 @@ class AppointmentProposalsTest extends TestCase
                 'completed_at' => now(), 'claim_token' => null, 'claimed_until' => null,
             ]);
         }
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', 'next-'.AiTurn::query()->count(), 'A subsequent Customer response');
+        WhatsAppText::accept($this->business, 'sender', 'next-'.AiTurn::query()->count(), 'A subsequent Customer response');
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
     }
 

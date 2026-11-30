@@ -39,6 +39,7 @@ use Laravel\Ai\Exceptions\RateLimitedException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class AiTurnRetryLifecycleTest extends TestCase
@@ -509,11 +510,11 @@ class AiTurnRetryLifecycleTest extends TestCase
         $appointment = Appointment::factory()->for($service)->for($professional)->for($customer)->create([
             'status' => 'confirmed', 'starts_at' => '2030-02-01 10:00 UTC', 'ends_at' => '2030-02-01 11:00 UTC',
         ]);
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '1', 'Cancel');
+        WhatsAppText::accept($this->business, 'sender', '1', 'Cancel');
         $claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
         $prepared = app(PrepareAppointmentProposal::class)->handle($this->business, $claim, AppointmentProposalOperation::Cancel, ['appointment_id' => $appointment->id]);
         $this->turns->complete($this->business, $claim, 'Confirm cancellation?');
-        $confirming = $this->turns->inbound($this->business, 'whatsapp', 'sender', '2', 'Yes');
+        $confirming = WhatsAppText::accept($this->business, 'sender', '2', 'Yes');
         $claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
         $result = app(ConfirmAppointmentProposal::class)->handle($this->business, $claim, true);
         $this->assertSame('cancelled', $result['outcome']);

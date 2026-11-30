@@ -2,24 +2,31 @@
 
 namespace Tests\Feature;
 
+use App\Application\Conversation\AiTurnCoordinator;
 use App\Application\Conversation\AiTurnState;
 use App\Application\Conversation\ConversationAgent;
 use App\Application\Conversation\ConversationTurnProcessor;
 use App\Application\Conversation\ReconcileConversationTurns;
+use App\Application\WhatsApp\WhatsAppDeliveryReady;
+use App\Application\WhatsApp\WhatsAppDeliveryState;
 use App\Jobs\ProcessConversationTurn;
 use App\Models\AiTurn;
 use App\Models\Business;
 use App\Models\ChannelIdentity;
 use App\Models\Conversation;
+use App\Models\WhatsAppInboundEvent;
+use App\Models\WhatsAppMessageDelivery;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use RedisException;
+use RuntimeException;
 use Tests\TestCase;
 
 class WhatsAppInboundControllerTest extends TestCase
@@ -133,18 +140,133 @@ class WhatsAppInboundControllerTest extends TestCase
         $this->assertNothingAccepted();
     }
 
-    public function test_returns_422_for_unsupported_user_messages_without_acknowledging_them(): void
+    public function test_unsupported_user_messages_receive_one_durable_reply_without_ai_or_conversation_history(): void
+    {
+        $business = $this->associateBusiness();
+        Queue::fake();
+        Event::fake([WhatsAppDeliveryReady::class]);
+        ConversationAgent::fake()->preventStrayPrompts();
+        $message = ['message_type' => 'image', 'content' => null];
+
+        $this->send($message)->assertAccepted()->assertExactJson(['status' => 'accepted']);
+        $this->travel(12)->hours();
+        $this->send($message)->assertOk()->assertExactJson(['status' => 'duplicate']);
+
+        $delivery = WhatsAppMessageDelivery::sole();
+        $this->assertSame(WhatsAppDeliveryState::Pending, $delivery->state);
+        $this->assertSame('Por el momento, solo puedo atender consultas mediante mensajes de texto. Por favor, escríbeme tu consulta.', $delivery->content);
+        $this->assertNull($delivery->assistant_message_id);
+        $this->assertNull($delivery->ai_turn_id);
+        $this->assertDatabaseHas('whatsapp_inbound_events', [
+            'id' => $delivery->inbound_event_id, 'business_id' => $business->id, 'inbound_message_id' => null,
+            'phone_number_id' => self::PhoneNumberId, 'sender_id' => self::SenderId,
+            'message_id' => 'wamid.test', 'message_type' => 'image',
+        ]);
+        $this->assertDatabaseCount('whatsapp_inbound_events', 1);
+        $this->assertDatabaseCount('conversations', 0);
+        $this->assertDatabaseCount('conversation_messages', 0);
+        $this->assertDatabaseCount('ai_turns', 0);
+        Event::assertDispatchedOnce(WhatsAppDeliveryReady::class);
+        Queue::assertNothingPushed();
+        ConversationAgent::assertNeverPrompted();
+    }
+
+    #[TestWith(['text', 'image'])]
+    #[TestWith(['image', 'text'])]
+    #[TestWith(['image', 'audio'])]
+    public function test_returns_409_if_an_accepted_identifier_is_reused_with_another_type(string $firstType, string $secondType): void
     {
         $this->associateBusiness();
         Queue::fake();
-        $payload = $this->payload(['message_type' => 'image']);
-        unset($payload['content']);
+        $this->send(['message_type' => $firstType])->assertAccepted();
 
-        $this->postJson(self::Endpoint, $payload, ['Authorization' => 'Bearer '.self::Token])
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors(['message_type' => 'This message type is not handled by this endpoint yet.'])
-            ->assertJsonMissingValidationErrors('content');
+        $this->send(['message_type' => $secondType])->assertConflict();
+
+        $this->assertSame($firstType, WhatsAppInboundEvent::sole()->message_type);
+        $this->assertDatabaseCount('ai_turns', $firstType === 'text' ? 1 : 0);
+        $this->assertDatabaseCount('whatsapp_message_deliveries', $firstType === 'text' ? 0 : 1);
+    }
+
+    public function test_preserves_duplicate_detection_and_order_for_text_accepted_before_the_ledger(): void
+    {
+        $business = $this->associateBusiness();
+        Queue::fake();
+        $legacy = app(AiTurnCoordinator::class)->inbound($business, 'whatsapp', self::SenderId, 'wamid.test', $this->payload()['content']);
+        $this->send(['message_type' => 'image'])->assertConflict();
+        $this->send(['message_id' => 'wamid.more-recent', 'message_type' => 'image'])->assertAccepted();
+
+        $this->send()->assertOk()->assertExactJson(['status' => 'duplicate']);
+
+        $legacyEvent = WhatsAppInboundEvent::query()->orderBy('id')->firstOrFail();
+        $this->assertSame($legacy->inbound_message_id, $legacyEvent->id);
+        $this->assertSame('wamid.test', $legacyEvent->message_id);
+        $this->assertDatabaseCount('ai_turns', 1);
+        Queue::assertPushedOnce(ProcessConversationTurn::class);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_returns_503_for_completed_replay_without_a_delivery_even_if_routing_exists(bool $hasRouting): void
+    {
+        $business = $this->associateBusiness();
+        Queue::fake();
+        $this->send()->assertAccepted();
+        $turns = app(AiTurnCoordinator::class);
+        $response = $turns->complete($business, $turns->claimNext($business, 'whatsapp', self::SenderId), 'Una respuesta previa.');
+        DB::table('whatsapp_message_deliveries')->delete();
+        if (! $hasRouting) {
+            DB::table('whatsapp_inbound_events')->delete();
+        }
+        Event::fake([WhatsAppDeliveryReady::class]);
+
+        $this->send()->assertServiceUnavailable()
+            ->assertExactJson(['message' => 'WhatsApp inbound message acceptance failed.']);
+
+        $turn = AiTurn::sole();
+        $this->assertSame(AiTurnState::Completed, $turn->state);
+        $this->assertSame($response->id, $turn->assistant_message_id);
+        $this->assertDatabaseCount('conversation_messages', 2);
+        $this->assertDatabaseCount('whatsapp_inbound_events', (int) $hasRouting);
+        $this->assertDatabaseCount('whatsapp_message_deliveries', 0);
+        Queue::assertPushedOnce(ProcessConversationTurn::class);
+        Event::assertNotDispatched(WhatsAppDeliveryReady::class);
+    }
+
+    public function test_returns_503_and_rolls_back_unsupported_acceptance_if_the_reply_insert_fails(): void
+    {
+        $this->associateBusiness();
+        Queue::fake();
+        Event::fake([WhatsAppDeliveryReady::class]);
+        $failInsert = true;
+        WhatsAppMessageDelivery::creating(function (WhatsAppMessageDelivery $delivery) use (&$failInsert): void {
+            if ($failInsert) {
+                $delivery->content = null;
+            }
+        });
+
+        try {
+            $this->send(['message_type' => 'image'])->assertServiceUnavailable();
+        } finally {
+            $failInsert = false;
+        }
+
         $this->assertNothingAccepted();
+        Event::assertNotDispatched(WhatsAppDeliveryReady::class);
+        $this->send(['message_type' => 'image'])->assertAccepted();
+        $this->assertDatabaseCount('whatsapp_message_deliveries', 1);
+    }
+
+    public function test_returns_202_when_the_after_commit_delivery_handoff_fails(): void
+    {
+        $this->associateBusiness();
+        Event::listen(WhatsAppDeliveryReady::class, static function (): void {
+            throw new RuntimeException('Simulated dispatch failure');
+        });
+
+        $this->send(['message_type' => 'image'])->assertAccepted()->assertExactJson(['status' => 'accepted']);
+
+        $this->assertSame(WhatsAppDeliveryState::Pending, WhatsAppMessageDelivery::sole()->state);
+        $this->send(['message_type' => 'image'])->assertOk()->assertExactJson(['status' => 'duplicate']);
     }
 
     #[TestWith(['reaction'])]
@@ -251,6 +373,7 @@ class WhatsAppInboundControllerTest extends TestCase
         $this->assertDatabaseHas('conversations', ['sender_identity' => $unregistered, 'customer_id' => null]);
         $this->assertDatabaseCount('customers', 1);
         $this->assertDatabaseCount('channel_identities', 1);
+        $this->assertDatabaseCount('whatsapp_message_deliveries', 2);
         ConversationAgent::assertPromptedTimes(2);
     }
 
@@ -321,6 +444,8 @@ class WhatsAppInboundControllerTest extends TestCase
         $this->assertDatabaseCount('conversations', 0);
         $this->assertDatabaseCount('conversation_messages', 0);
         $this->assertDatabaseCount('ai_turns', 0);
+        $this->assertDatabaseCount('whatsapp_inbound_events', 0);
+        $this->assertDatabaseCount('whatsapp_message_deliveries', 0);
         Queue::assertNothingPushed();
     }
 }

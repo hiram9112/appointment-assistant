@@ -39,6 +39,7 @@ use Laravel\Ai\Prompts\AgentPrompt;
 use Laravel\Ai\Tools\Request;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class PrepareAppointmentProposalTest extends TestCase
@@ -73,7 +74,7 @@ class PrepareAppointmentProposalTest extends TestCase
         $this->customer = Customer::factory()->create();
         ChannelIdentity::factory()->for($this->customer)->create(['external_id' => 'sender']);
         $this->turns = app(AiTurnCoordinator::class);
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '1', 'Book with Laura');
+        WhatsAppText::accept($this->business, 'sender', '1', 'Book with Laura');
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
     }
 
@@ -580,7 +581,7 @@ class PrepareAppointmentProposalTest extends TestCase
         $this->create();
         $old = AppointmentProposal::sole();
         $this->turns->complete($this->business, $this->claim, 'Confirm?');
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '2', 'Instead at 14:00');
+        WhatsAppText::accept($this->business, 'sender', '2', 'Instead at 14:00');
         try {
             $this->turns->processNext($this->business, 'whatsapp', 'sender', function (AiTurnClaim $claim): string {
                 $this->claim = $claim;
@@ -662,7 +663,7 @@ class PrepareAppointmentProposalTest extends TestCase
     {
         $this->create();
         $this->travel(13)->hours();
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '2', 'New interaction');
+        WhatsAppText::accept($this->business, 'sender', '2', 'New interaction');
         $this->assertSame(AiTurnOutcome::Superseded, $this->turns->complete($this->business, $this->claim, 'Old question'));
         $this->assertSame(AppointmentProposalState::Prepared, AppointmentProposal::sole()->state);
         ConversationAgent::fake(['Fresh answer'])->preventStrayPrompts();

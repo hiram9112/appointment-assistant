@@ -23,8 +23,7 @@ final class ConversationHandler
             'content' => ['required', 'string'],
         ])->validate();
 
-        $participant = json_encode([(string) $business->getKey(), $channel, $senderIdentity], JSON_THROW_ON_ERROR);
-        $key = hash('sha256', json_encode([$participant, $messageId], JSON_THROW_ON_ERROR));
+        $key = self::inboundIdempotencyKey($business->id, $channel, $senderIdentity, $messageId);
 
         return DB::transaction(function () use ($business, $channel, $senderIdentity, $content, $key): ConversationMessage|ConversationOutcome {
             $existing = ConversationMessage::query()->where('idempotency_key', $key)->first();
@@ -55,6 +54,13 @@ final class ConversationHandler
 
             return $message;
         });
+    }
+
+    public static function inboundIdempotencyKey(int $businessId, string $channel, string $senderIdentity, string $messageId): string
+    {
+        $participant = json_encode([(string) $businessId, $channel, $senderIdentity], JSON_THROW_ON_ERROR);
+
+        return hash('sha256', json_encode([$participant, $messageId], JSON_THROW_ON_ERROR));
     }
 
     public function assistant(Business $business, int $conversationId, mixed $content): ConversationMessage|ConversationOutcome

@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Application\Conversation\AiTurnCoordinator;
 use App\Application\Conversation\ConversationTurnProcessor;
 use App\Models\Business;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
@@ -11,6 +10,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use Psr\Http\Message\RequestInterface;
 use Tests\Evaluations\ConversationAgent\AppointmentOperationsEvaluationRunner;
 use Tests\Evaluations\ConversationAgent\EvaluationProviderGuard;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class ConversationAgentToolSchemaTest extends TestCase
@@ -50,7 +50,7 @@ class ConversationAgentToolSchemaTest extends TestCase
             ]],
             'usage' => ['input_tokens' => 10, 'output_tokens' => 10],
         ])]);
-        app(AiTurnCoordinator::class)->inbound($business, 'whatsapp', 'synthetic-sender', 'schema-turn', 'Información, por favor.');
+        WhatsAppText::accept($business, 'synthetic-sender', 'schema-turn', 'Información, por favor.');
 
         app(ConversationTurnProcessor::class)->processNext($business, 'whatsapp', 'synthetic-sender');
 

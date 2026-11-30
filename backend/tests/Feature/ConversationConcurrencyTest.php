@@ -113,6 +113,7 @@ class ConversationConcurrencyTest extends TestCase
             if ($viaWebhook) {
                 $this->assertSame(["202:accepted:1\n", "200:duplicate:0\n"], $results);
                 $this->assertSame(1, $db->table('ai_turns')->whereIn('inbound_message_id', $messages)->count());
+                $this->assertSame(1, $db->table('whatsapp_inbound_events')->whereIn('inbound_message_id', $messages)->count());
             } else {
                 foreach ($results as $line) {
                     $this->assertMatchesRegularExpression('/^message:\d+\n$/', $line ?: '');
@@ -133,6 +134,7 @@ class ConversationConcurrencyTest extends TestCase
             $ids = $db->table('conversations')->where('business_id', $business->id)->pluck('id');
             if ($viaWebhook) {
                 $messages = $db->table('conversation_messages')->whereIn('conversation_id', $ids)->pluck('id');
+                $db->table('whatsapp_inbound_events')->whereIn('inbound_message_id', $messages)->delete();
                 $db->table('ai_turns')->whereIn('inbound_message_id', $messages)->delete();
             }
             $db->table('conversation_messages')->whereIn('conversation_id', $ids)->delete();

@@ -2,6 +2,7 @@
 
 namespace App\Application\Conversation;
 
+use App\Application\WhatsApp\RecordWhatsAppDelivery;
 use App\Jobs\ProcessConversationTurn;
 use App\Models\AiTurn;
 use App\Models\AppointmentProposal;
@@ -26,6 +27,7 @@ final class AiTurnCoordinator
     public function __construct(
         private ConversationHandler $conversations,
         private ConversationParticipantLock $lock,
+        private RecordWhatsAppDelivery $whatsAppDeliveries,
     ) {}
 
     /** Atomically persist an S10 inbound message and its one logical AI turn. */
@@ -210,6 +212,9 @@ final class AiTurnCoordinator
                 'state' => AppointmentProposalState::Pending,
                 'confirmation_request_message_id' => $message->id,
             ]);
+        }
+        if ($conversation->channel === 'whatsapp') {
+            $this->whatsAppDeliveries->forAssistantResponse($conversation, $turn, $message);
         }
 
         return $message;

@@ -31,6 +31,7 @@ use Illuminate\Support\Str;
 use Laravel\Ai\Responses\Data\ToolCall;
 use RedisException;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class ConversationReconciliationTest extends TestCase
@@ -404,7 +405,9 @@ class ConversationReconciliationTest extends TestCase
 
     private function inbound(Business $business, string $content, string $sender = 'sender', string $channel = 'web'): AiTurn
     {
-        return app(AiTurnCoordinator::class)->inbound($business, $channel, $sender, $content, $content);
+        return $channel === 'whatsapp'
+            ? WhatsAppText::accept($business, $sender, $content, $content)
+            : app(AiTurnCoordinator::class)->inbound($business, $channel, $sender, $content, $content);
     }
 
     private function claimFinalization(Business $business, string $sender, int $seconds): AiTurnClaim

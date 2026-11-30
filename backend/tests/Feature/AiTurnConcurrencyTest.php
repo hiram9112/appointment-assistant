@@ -26,6 +26,8 @@ use App\Models\ConversationMessage;
 use App\Models\Customer;
 use App\Models\Professional;
 use App\Models\Service;
+use App\Models\WhatsAppInboundEvent;
+use App\Models\WhatsAppMessageDelivery;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Carbon;
@@ -33,6 +35,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class AiTurnConcurrencyTest extends TestCase
@@ -111,6 +115,55 @@ class AiTurnConcurrencyTest extends TestCase
         ];
     }
 
+    #[TestWith(['text', 'text', 'Duplicate'])]
+    #[TestWith(['image', 'image', 'Duplicate'])]
+    #[TestWith(['text', 'image', 'ConflictingMessage'])]
+    #[TestWith(['image', 'text', 'ConflictingMessage'])]
+    public function test_concurrent_whatsapp_reuse_has_one_acceptance(string $firstType, string $secondType, string $expected): void
+    {
+        $first = $this->start('whatsapp_inbound', ['message' => 'wamid.same', 'type' => $firstType], 'whatsapp_event');
+        $this->assertSame("locked\n", $this->line($first));
+        $second = $this->start('whatsapp_inbound', ['message' => 'wamid.same', 'type' => $secondType]);
+        $this->assertBlocked($first, $second);
+
+        $this->release($first);
+
+        $this->assertSame(['kind' => 'outcome', 'name' => 'Accepted'], $this->finish($first));
+        $this->assertSame(['kind' => 'outcome', 'name' => $expected], $this->finish($second));
+        $this->assertSame($firstType, WhatsAppInboundEvent::sole()->message_type);
+        $this->assertDatabaseCount('ai_turns', $firstType === 'text' ? 1 : 0);
+        $this->assertDatabaseCount('whatsapp_message_deliveries', $firstType === 'text' ? 0 : 1);
+    }
+
+    public function test_interleaved_whatsapp_events_keep_inbound_order_even_when_replies_persist_out_of_order(): void
+    {
+        $first = $this->start('whatsapp_inbound', ['message' => 'wamid.text-1', 'type' => 'text'], 'whatsapp_event');
+        $this->assertSame("locked\n", $this->line($first));
+        $second = $this->start('whatsapp_inbound', ['message' => 'wamid.image-2', 'type' => 'image']);
+        $this->assertBlocked($first, $second);
+        $other = $this->start('whatsapp_inbound', ['message' => 'wamid.image.other', 'type' => 'image', 'sender' => 'other']);
+        $this->assertSame('Accepted', $this->finish($other)['name']);
+        $this->release($first);
+        $this->assertSame('Accepted', $this->finish($first)['name']);
+        $this->assertSame('Accepted', $this->finish($second)['name']);
+        $third = $this->start('whatsapp_inbound', ['message' => 'wamid.text-3', 'type' => 'text']);
+        $this->assertSame('Accepted', $this->finish($third)['name']);
+
+        $turns = app(AiTurnCoordinator::class);
+        $firstClaim = $turns->claimNext($this->business, 'whatsapp', 'sender');
+        $turns->complete($this->business, $firstClaim, 'First reply');
+        $lastClaim = $turns->claimNext($this->business, 'whatsapp', 'sender');
+        $turns->complete($this->business, $lastClaim, 'Last reply');
+
+        $events = WhatsAppInboundEvent::query()->where('sender_id', 'sender')->orderBy('id')->get();
+        $this->assertSame(['wamid.text-1', 'wamid.image-2', 'wamid.text-3'], $events->pluck('message_id')->all());
+        $this->assertSame([$firstClaim->inboundMessage->id, null, $lastClaim->inboundMessage->id], $events->pluck('inbound_message_id')->all());
+        $this->assertSame(
+            [$events[1]->id, $events[0]->id, $events[2]->id],
+            WhatsAppMessageDelivery::query()->whereIn('inbound_event_id', $events->modelKeys())->orderBy('id')->pluck('inbound_event_id')->all(),
+        );
+    }
+
     public function test_independent_participants_can_claim_while_another_claim_transaction_is_open(): void
     {
         $coordinator = app(AiTurnCoordinator::class);
@@ -129,12 +182,12 @@ class AiTurnConcurrencyTest extends TestCase
     public function test_concurrent_customer_registration_reuses_one_identity_and_associates_each_current_conversation(bool $differentBusiness): void
     {
         $coordinator = app(AiTurnCoordinator::class);
-        $coordinator->inbound($this->business, 'whatsapp', 'sender', '1', 'Register me');
+        WhatsAppText::accept($this->business, 'sender', '1', 'Register me');
         $claim = $coordinator->claimNext($this->business, 'whatsapp', 'sender');
         $otherBusiness = $differentBusiness ? Business::factory()->create() : $this->business;
         $otherClaim = $claim;
         if ($differentBusiness) {
-            $coordinator->inbound($otherBusiness, 'whatsapp', 'sender', '1', 'Register me too');
+            WhatsAppText::accept($otherBusiness, 'sender', '1', 'Register me too');
             $otherClaim = $coordinator->claimNext($otherBusiness, 'whatsapp', 'sender');
         }
 
@@ -175,7 +228,7 @@ class AiTurnConcurrencyTest extends TestCase
     public function test_stale_attempt_cannot_register_an_unidentified_contact(): void
     {
         $coordinator = app(AiTurnCoordinator::class);
-        $coordinator->inbound($this->business, 'whatsapp', 'sender', '1', 'Register me');
+        WhatsAppText::accept($this->business, 'sender', '1', 'Register me');
         $claim = $coordinator->claimNext($this->business, 'whatsapp', 'sender', 60);
         $takeover = $this->start('claim_customer', [], 'claim', '2030-01-01 12:01:00 UTC');
         $this->assertSame("locked\n", $this->line($takeover));
@@ -893,12 +946,12 @@ class AiTurnConcurrencyTest extends TestCase
             'starts_at' => '2030-02-01 10:00 UTC', 'ends_at' => '2030-02-01 11:00 UTC', 'status' => 'confirmed',
         ]);
         $coordinator = app(AiTurnCoordinator::class);
-        $coordinator->inbound($this->business, 'whatsapp', $sender, '1', 'Cancelar mi cita');
+        WhatsAppText::accept($this->business, $sender, '1', 'Cancelar mi cita');
         $claim = $coordinator->claimNext($this->business, 'whatsapp', $sender);
         $result = app(PrepareAppointmentProposal::class)->handle($this->business, $claim, AppointmentProposalOperation::Cancel, ['appointment_id' => $appointment->id]);
         $this->assertSame('prepared', $result['status']);
         $coordinator->complete($this->business, $claim, '¿Confirmas la cancelación?');
-        $coordinator->inbound($this->business, 'whatsapp', $sender, '2', 'Sí');
+        WhatsAppText::accept($this->business, $sender, '2', 'Sí');
 
         return [
             $coordinator->claimNext($this->business, 'whatsapp', $sender),
@@ -950,6 +1003,9 @@ class AiTurnConcurrencyTest extends TestCase
             }
             if ($barrier === 'after_insert') {
                 App\Models\ConversationMessage::created(fn () => $wait('locked'));
+            }
+            if ($barrier === 'whatsapp_event') {
+                App\Models\WhatsAppInboundEvent::created(fn () => $wait('locked'));
             }
             if ($barrier === 'claim') {
                 App\Models\AiTurn::updating(fn () => $wait('locked'));
@@ -1033,7 +1089,14 @@ class AiTurnConcurrencyTest extends TestCase
                         }
                     })(),
                     'inbound' => $coordinator->inbound($business, 'web', $sender, $data['message'], 'hello'),
-                    'inbound_customer' => $coordinator->inbound($business, 'whatsapp', $sender, $data['message'], 'hello'),
+                    'inbound_customer' => Tests\Fixtures\WhatsAppText::accept($business, $sender, $data['message'], 'hello'),
+                    'whatsapp_inbound' => app(App\Application\WhatsApp\AcceptWhatsAppInboundMessage::class)->handle($business, [
+                        'phone_number_id' => '100',
+                        'sender_id' => $sender,
+                        'message_id' => $data['message'],
+                        'message_type' => $data['type'],
+                        'content' => 'hello',
+                    ]),
                     'claim' => $coordinator->claimNext($business, 'web', $sender),
                     'claim_finalization' => $coordinator->claimFinalizationNext($business, 'web', $sender),
                     'finalize' => (function () use ($coordinator, $business, $sender, $wait) {
@@ -1103,6 +1166,7 @@ class AiTurnConcurrencyTest extends TestCase
                     is_array($result) => $result,
                     is_string($result) => json_decode($result, true, flags: JSON_THROW_ON_ERROR),
                     $result instanceof App\Application\Conversation\AiTurnOutcome => ['kind' => 'outcome', 'name' => $result->name],
+                    $result instanceof App\Application\WhatsApp\WhatsAppInboundOutcome => ['kind' => 'outcome', 'name' => $result->name],
                     $result instanceof App\Application\Conversation\AppointmentProposalOutcome => ['kind' => 'proposal_outcome', 'name' => $result->name],
                     $result instanceof App\Models\AppointmentProposal => ['kind' => 'proposal', 'id' => $result->id],
                     $result instanceof App\Application\Conversation\AiTurnClaim => ['kind' => 'claim', 'id' => $result->turnId, 'token' => $result->token],

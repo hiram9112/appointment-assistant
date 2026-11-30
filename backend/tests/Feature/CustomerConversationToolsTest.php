@@ -29,6 +29,7 @@ use Laravel\Ai\Contracts\Tool;
 use Laravel\Ai\Tools\Request;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class CustomerConversationToolsTest extends TestCase
@@ -47,7 +48,7 @@ class CustomerConversationToolsTest extends TestCase
         Carbon::setTestNow('2030-01-01 12:00:00 UTC');
         $this->business = Business::factory()->create(['timezone' => 'Europe/Madrid']);
         $this->turns = app(AiTurnCoordinator::class);
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '1', 'I would like an Appointment');
+        WhatsAppText::accept($this->business, 'sender', '1', 'I would like an Appointment');
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
     }
 
@@ -121,7 +122,7 @@ class CustomerConversationToolsTest extends TestCase
         $this->assertDatabaseCount('customers', 1);
         $this->assertDatabaseCount('channel_identities', 1);
         $this->turns->complete($this->business, $this->claim, 'Registration complete; continuing your booking.');
-        $turn = $this->turns->inbound($this->business, 'whatsapp', 'sender', '2', 'Thank you');
+        $turn = WhatsAppText::accept($this->business, 'sender', '2', 'Thank you');
         $history = $this->turns->completedBefore($this->business, $turn->inbound_message_id);
         $this->assertCount(1, $history);
         $this->assertSame('I would like an Appointment', $history[0]->inboundMessage->content);
@@ -134,7 +135,7 @@ class CustomerConversationToolsTest extends TestCase
         $old = $this->conversation();
         $this->turns->complete($this->business, $this->claim, 'Welcome');
         Carbon::setTestNow(now()->addHours(12));
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '2', 'Hello again');
+        WhatsAppText::accept($this->business, 'sender', '2', 'Hello again');
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
 
         $this->assertNotSame($old->id, $this->conversation()->id);
@@ -231,7 +232,7 @@ class CustomerConversationToolsTest extends TestCase
                 break;
             case 'replacement':
                 Carbon::setTestNow(now()->addHours(12));
-                $this->turns->inbound($business, 'whatsapp', 'sender', '2', 'New Conversation');
+                WhatsAppText::accept($business, 'sender', '2', 'New Conversation');
                 break;
             case 'wrong business':
                 $business = Business::factory()->create();
@@ -240,7 +241,7 @@ class CustomerConversationToolsTest extends TestCase
                 $this->claim = new AiTurnClaim($this->claim->turnId, 'wrong', $this->claim->inboundMessage);
                 break;
             case 'wrong message':
-                $other = $this->turns->inbound($business, 'whatsapp', 'other', '1', 'Other');
+                $other = WhatsAppText::accept($business, 'other', '1', 'Other');
                 $this->claim = new AiTurnClaim($this->claim->turnId, $this->claim->token, $other->inboundMessage);
                 break;
         }

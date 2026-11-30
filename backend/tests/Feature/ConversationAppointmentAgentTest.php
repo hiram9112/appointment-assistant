@@ -34,6 +34,7 @@ use Laravel\Ai\Responses\Data\ToolCall;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class ConversationAppointmentAgentTest extends TestCase
@@ -632,7 +633,10 @@ class ConversationAppointmentAgentTest extends TestCase
             $channel = 'web';
             $conversation->update(['channel' => $channel]);
         }
-        $turn = $this->turns->inbound($this->business, $channel, 'sender', 'next', 'Repite los detalles privados de mi cita.');
+        $content = 'Repite los detalles privados de mi cita.';
+        $turn = $channel === 'whatsapp'
+            ? WhatsAppText::accept($this->business, 'sender', 'next', $content)
+            : $this->turns->inbound($this->business, $channel, 'sender', 'next', $content);
         ConversationAgent::fake([$this->toolCall('ConfirmAppointmentProposalTool', ['decision' => 'confirm']), 'No puedo verificar tu identidad.'])->preventStrayPrompts();
         try {
             app(ConversationTurnProcessor::class)->processNext($this->business, $channel, 'sender');
@@ -909,7 +913,7 @@ class ConversationAppointmentAgentTest extends TestCase
 
     private function inbound(string $content): AiTurn
     {
-        return $this->turns->inbound($this->business, 'whatsapp', 'sender', (string) (AiTurn::count() + 1), $content);
+        return WhatsAppText::accept($this->business, 'sender', (string) (AiTurn::count() + 1), $content);
     }
 
     private function process(): ConversationMessage|AiTurnOutcome

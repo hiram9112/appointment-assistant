@@ -28,6 +28,7 @@ use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\DB;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class ConversationEmergencyResponseTest extends TestCase
@@ -207,7 +208,7 @@ class ConversationEmergencyResponseTest extends TestCase
 
     private function inbound(string $messageId): AiTurn
     {
-        return $this->turns->inbound($this->business, 'whatsapp', 'sender', $messageId, 'Sí');
+        return WhatsAppText::accept($this->business, 'sender', $messageId, 'Sí');
     }
 
     private function process(): ConversationMessage|AiTurnOutcome

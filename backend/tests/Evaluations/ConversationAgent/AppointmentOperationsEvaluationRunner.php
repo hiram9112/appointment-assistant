@@ -5,7 +5,6 @@ namespace Tests\Evaluations\ConversationAgent;
 use App\Application\Appointment\CreateAppointment;
 use App\Application\Appointment\GetCustomerAppointments;
 use App\Application\Availability\CalculateAvailability;
-use App\Application\Conversation\AiTurnCoordinator;
 use App\Application\Conversation\AiTurnState;
 use App\Application\Conversation\AppointmentProposalPresentation;
 use App\Application\Conversation\ConversationAgent;
@@ -34,6 +33,7 @@ use Laravel\Ai\Events\ToolFailed;
 use Laravel\Ai\Events\ToolInvoked;
 use Laravel\Ai\Messages\Message;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Throwable;
 
 /** Developer-only live orchestration; PHPUnit exercises this same path with fake provider HTTP. */
@@ -151,10 +151,9 @@ final class AppointmentOperationsEvaluationRunner
             $this->current['fixture_overlay'] = ['competing_appointment_id' => $appointment->id, 'proposal_id' => $proposal->id];
         }
         $this->current['before'] = $this->snapshot();
-        $turns = app(AiTurnCoordinator::class);
         $turn = ($specification['resume'] ?? false) ? $this->lastTurn
             : (($specification['queued'] ?? false) ? $this->queued
-                : $turns->inbound($this->business, 'whatsapp', $sender, (string) $index, $specification['prompt']));
+                : WhatsAppText::accept($this->business, $sender, (string) $index, $specification['prompt']));
         if (! $turn instanceof AiTurn) {
             throw new RuntimeException('evaluation_fixture_mismatch');
         }
@@ -393,7 +392,7 @@ final class AppointmentOperationsEvaluationRunner
                 'result' => $result, 'persisted_proposal' => $proposal?->structuredDetails()];
             $this->save();
             if (($this->specification['queue_premature'] ?? false) && $this->queued === null && ($result['status'] ?? null) === 'prepared') {
-                $this->queued = app(AiTurnCoordinator::class)->inbound($this->business, 'whatsapp', $sender, 'premature', 'Sí, confirmo antes de recibir la pregunta.');
+                $this->queued = WhatsAppText::accept($this->business, $sender, 'premature', 'Sí, confirmo antes de recibir la pregunta.');
             }
             $fault = $this->specification['interrupt'] ?? null;
             if (($fault === 'after_preparation' && ($result['status'] ?? null) === 'prepared')

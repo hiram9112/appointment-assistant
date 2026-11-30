@@ -2,8 +2,8 @@
 
 namespace App\Http\Controllers;
 
-use App\Application\Conversation\AiTurnCoordinator;
-use App\Application\Conversation\ConversationOutcome;
+use App\Application\WhatsApp\AcceptWhatsAppInboundMessage;
+use App\Application\WhatsApp\WhatsAppInboundOutcome;
 use App\Http\Requests\WhatsAppInboundRequest;
 use App\Models\Business;
 use Illuminate\Support\Facades\Log;
@@ -13,7 +13,7 @@ use Throwable;
 
 final class WhatsAppInboundController extends Controller
 {
-    public function __invoke(WhatsAppInboundRequest $request, AiTurnCoordinator $turns): Response
+    public function __invoke(WhatsAppInboundRequest $request, AcceptWhatsAppInboundMessage $accept): Response
     {
         $message = $request->validated();
 
@@ -28,11 +28,7 @@ final class WhatsAppInboundController extends Controller
                 return response()->noContent();
             }
 
-            if ($message['message_type'] !== 'text') {
-                throw ValidationException::withMessages(['message_type' => 'This message type is not handled by this endpoint yet.']);
-            }
-
-            $turn = $turns->inbound($business, 'whatsapp', $message['sender_id'], $message['message_id'], $message['content']);
+            $result = $accept->handle($business, $message);
         } catch (ValidationException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
@@ -41,12 +37,10 @@ final class WhatsAppInboundController extends Controller
             return response()->json(['message' => 'WhatsApp inbound message acceptance failed.'], 503);
         }
 
-        if ($turn === ConversationOutcome::ConflictingMessage) {
-            return response()->json(['message' => 'The message identifier is already in use with different content.'], 409);
-        }
-
-        return $turn->wasRecentlyCreated
-            ? response()->json(['status' => 'accepted'], 202)
-            : response()->json(['status' => 'duplicate']);
+        return match ($result) {
+            WhatsAppInboundOutcome::Accepted => response()->json(['status' => 'accepted'], 202),
+            WhatsAppInboundOutcome::Duplicate => response()->json(['status' => 'duplicate']),
+            WhatsAppInboundOutcome::ConflictingMessage => response()->json(['message' => 'The message identifier is already in use with different content.'], 409),
+        };
     }
 }
