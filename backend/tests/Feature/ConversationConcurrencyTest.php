@@ -14,7 +14,7 @@ class ConversationConcurrencyTest extends TestCase
     use RefreshDatabase;
 
     #[DataProvider('races')]
-    public function test_concurrent_deliveries_are_serialized(bool $existing, bool $duplicate): void
+    public function test_concurrent_deliveries_are_serialized(bool $existing, bool $duplicate, bool $viaWebhook = false): void
     {
         $default = DB::getDefaultConnection();
         config(['database.connections.conversation_race' => config("database.connections.$default")]);
@@ -38,6 +38,24 @@ class ConversationConcurrencyTest extends TestCase
                 });
             }
             try {
+                if ($argv[4] === 'webhook') {
+                    $queue = Illuminate\Support\Facades\Queue::fake([App\Jobs\ProcessConversationTurn::class]);
+                    $request = Illuminate\Http\Request::create('/api/integrations/whatsapp/inbound', 'POST', server: [
+                        'CONTENT_TYPE' => 'application/json',
+                        'HTTP_AUTHORIZATION' => 'Bearer test-webhook-token',
+                    ], content: json_encode([
+                        'phone_number_id' => '123456789012345',
+                        'sender_id' => 'sender',
+                        'message_id' => $argv[2],
+                        'message_type' => 'text',
+                        'content' => 'same',
+                    ], JSON_THROW_ON_ERROR));
+                    $response = $app->make(Illuminate\Contracts\Http\Kernel::class)->handle($request);
+                    $status = json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR)['status'] ?? 'error';
+                    $jobs = $queue->pushed(App\Jobs\ProcessConversationTurn::class)->count();
+                    fwrite(STDOUT, "{$response->getStatusCode()}:$status:$jobs\n");
+                    exit;
+                }
                 $business = App\Models\Business::findOrFail($argv[1]);
                 $message = (new App\Application\Conversation\ConversationHandler)->inbound($business, 'web', 'sender', $argv[2], 'same');
                 fwrite(STDOUT, "message:$message->id\n");
@@ -48,9 +66,15 @@ class ConversationConcurrencyTest extends TestCase
             PHP;
         $workers = [];
         try {
+            $environment = array_merge(getenv(), [
+                'APP_ENV' => 'testing',
+                'N8N_TO_LARAVEL_TOKEN' => 'test-webhook-token',
+                'WHATSAPP_BUSINESS_PHONE_NUMBER_MAP' => json_encode(['123456789012345' => $business->id], JSON_THROW_ON_ERROR),
+            ]);
             foreach (['first', 'second'] as $index => $name) {
                 $id = $index === 0 || $duplicate ? 'first' : 'second';
-                $process = proc_open([PHP_BINARY, '-r', $code, (string) $business->id, $id, $name], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, base_path(), array_merge(getenv(), ['APP_ENV' => 'testing']));
+                $command = [PHP_BINARY, '-r', $code, (string) $business->id, $id, $name, $viaWebhook ? 'webhook' : 'direct'];
+                $process = proc_open($command, [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, base_path(), $environment);
                 $this->assertIsResource($process);
                 $workers[] = [$process, $pipes];
                 stream_set_timeout($pipes[1], 15);
@@ -70,11 +94,9 @@ class ConversationConcurrencyTest extends TestCase
             } while (! $blocked && microtime(true) < $deadline);
             $this->assertTrue($blocked, 'Second delivery did not wait for the participant lock.');
             fwrite($workers[0][1][0], "commit\n");
-            $ids = [];
+            $results = [];
             foreach ($workers as $index => [$process, $pipes]) {
-                $line = fgets($pipes[1]);
-                $this->assertMatchesRegularExpression('/^message:\d+\n$/', $line ?: '');
-                $ids[] = (int) substr($line, 8);
+                $results[] = fgets($pipes[1]);
                 fclose($pipes[0]);
                 fclose($pipes[1]);
                 $error = stream_get_contents($pipes[2]);
@@ -83,11 +105,20 @@ class ConversationConcurrencyTest extends TestCase
                 unset($workers[$index]);
                 $this->assertSame(0, $exit, $error);
             }
-            $this->assertSame($duplicate, $ids[0] === $ids[1]);
             $db = DB::connection('conversation_race');
             $conversations = $db->table('conversations')->where('business_id', $business->id)->pluck('id');
             $this->assertCount(1, $conversations);
-            $this->assertSame(($existing ? 1 : 0) + ($duplicate ? 1 : 2), $db->table('conversation_messages')->whereIn('conversation_id', $conversations)->count());
+            $messages = $db->table('conversation_messages')->whereIn('conversation_id', $conversations)->pluck('id');
+            $this->assertCount(($existing ? 1 : 0) + ($duplicate ? 1 : 2), $messages);
+            if ($viaWebhook) {
+                $this->assertSame(["202:accepted:1\n", "200:duplicate:0\n"], $results);
+                $this->assertSame(1, $db->table('ai_turns')->whereIn('inbound_message_id', $messages)->count());
+            } else {
+                foreach ($results as $line) {
+                    $this->assertMatchesRegularExpression('/^message:\d+\n$/', $line ?: '');
+                }
+                $this->assertSame($duplicate, $results[0] === $results[1]);
+            }
         } finally {
             foreach ($workers as [$process, $pipes]) {
                 proc_terminate($process);
@@ -100,6 +131,10 @@ class ConversationConcurrencyTest extends TestCase
             }
             $db = DB::connection('conversation_race');
             $ids = $db->table('conversations')->where('business_id', $business->id)->pluck('id');
+            if ($viaWebhook) {
+                $messages = $db->table('conversation_messages')->whereIn('conversation_id', $ids)->pluck('id');
+                $db->table('ai_turns')->whereIn('inbound_message_id', $messages)->delete();
+            }
             $db->table('conversation_messages')->whereIn('conversation_id', $ids)->delete();
             $db->table('conversations')->whereIn('id', $ids)->delete();
             $db->table('businesses')->where('id', $business->id)->delete();
@@ -109,6 +144,11 @@ class ConversationConcurrencyTest extends TestCase
 
     public static function races(): array
     {
-        return ['first distinct' => [false, false], 'existing distinct' => [true, false], 'duplicates' => [false, true]];
+        return [
+            'first distinct' => [false, false],
+            'existing distinct' => [true, false],
+            'duplicates' => [false, true],
+            'WhatsApp webhook duplicates' => [false, true, true],
+        ];
     }
 }
