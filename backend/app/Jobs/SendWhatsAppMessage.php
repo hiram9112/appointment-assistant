@@ -12,6 +12,8 @@ final class SendWhatsAppMessage implements ShouldQueue
 
     public int $tries = 1;
 
+    public int $timeout = 240;
+
     public function __construct(public readonly int $deliveryId)
     {
         $this->onQueue('whatsapp-delivery');

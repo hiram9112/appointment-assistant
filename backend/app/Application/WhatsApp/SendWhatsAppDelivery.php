@@ -2,9 +2,9 @@
 
 namespace App\Application\WhatsApp;
 
-use App\Application\Conversation\ConversationParticipantLock;
 use App\Models\WhatsAppMessageDelivery;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use LogicException;
 
@@ -13,8 +13,9 @@ final class SendWhatsAppDelivery
     private const ClaimLeaseSeconds = 300;
 
     public function __construct(
-        private ConversationParticipantLock $lock,
+        private WhatsAppDeliveryLifecycle $lifecycle,
         private N8nWhatsAppTransport $transport,
+        private RecordWhatsAppDeliveryStatus $status,
     ) {}
 
     public function handle(int $deliveryId): void
@@ -34,50 +35,51 @@ final class SendWhatsAppDelivery
 
         $result = $this->transport->send($claim);
 
-        DB::transaction(function () use ($claim, $result): void {
-            $this->lock->acquire($claim->inboundEvent->business_id, 'whatsapp', $claim->inboundEvent->sender_id);
+        $this->lifecycle->updateUnderLock($claim, function (WhatsAppMessageDelivery $delivery) use ($claim, $result): void {
             $now = now();
-            WhatsAppMessageDelivery::query()->whereKey($claim->id)
-                ->where('state', WhatsAppDeliveryState::Sending)
-                ->where('attempt_id', $claim->attempt_id)
-                ->where('claimed_until', '>', $now)
-                ->update([
-                    'state' => $result['state'],
-                    'claimed_until' => null,
-                    'provider_message_id' => $result['provider_message_id'] ?? null,
-                    'provider_error_code' => $result['provider_error_code'] ?? null,
-                    'accepted_at' => $result['state'] === WhatsAppDeliveryState::Accepted ? $now : null,
+            if ($delivery->state !== WhatsAppDeliveryState::Sending || $delivery->terminal_at !== null
+                || $delivery->attempt_id !== $claim->attempt_id || ! $delivery->claimed_until?->gt($now)) {
+                return;
+            }
+
+            if ($result['state'] === WhatsAppDeliveryState::Accepted) {
+                if ($this->status->applyEvidence($delivery, $result['provider_message_id'], 'sent', $now)) {
+                    return;
+                }
+
+                Log::warning('WhatsApp send acceptance correlation failed.', [
+                    'delivery_id' => $delivery->id,
+                    'attempt_id' => $delivery->attempt_id,
                 ]);
+            }
+
+            $this->lifecycle->recordSendFailure($delivery, $result['provider_error_code'] ?? null, $now);
         });
     }
 
     private function claim(int $deliveryId): ?WhatsAppMessageDelivery
     {
-        $pending = WhatsAppMessageDelivery::query()->with('inboundEvent')
-            ->where('state', WhatsAppDeliveryState::Pending)->find($deliveryId);
-        if ($pending === null) {
+        $maxAttempts = $this->lifecycle->maxAttempts();
+        $candidate = WhatsAppMessageDelivery::query()->with('inboundEvent')
+            ->readyToSend(now(), $maxAttempts)->find($deliveryId);
+        if ($candidate === null) {
             return null;
         }
 
-        return DB::transaction(function () use ($pending): ?WhatsAppMessageDelivery {
-            $inbound = $pending->inboundEvent;
-            $this->lock->acquire($inbound->business_id, 'whatsapp', $inbound->sender_id);
-
-            $delivery = WhatsAppMessageDelivery::query()->where('state', WhatsAppDeliveryState::Pending)
-                ->lockForUpdate()->find($pending->id);
-            if ($delivery === null) {
+        return $this->lifecycle->updateUnderLock($candidate, function (WhatsAppMessageDelivery $delivery) use ($maxAttempts): ?WhatsAppMessageDelivery {
+            $now = now();
+            if (! WhatsAppMessageDelivery::query()->whereKey($delivery->id)->readyToSend($now, $maxAttempts)->exists()) {
                 return null;
             }
 
             $delivery->state = WhatsAppDeliveryState::Sending;
             $delivery->attempt_count++;
             $delivery->attempt_id = (string) Str::uuid();
-            $delivery->claimed_until = now()->addSeconds(self::ClaimLeaseSeconds);
-            if (! $delivery->save()) {
-                throw new LogicException('The WhatsApp delivery claim could not be persisted.');
-            }
+            $delivery->claimed_until = $now->addSeconds(self::ClaimLeaseSeconds);
+            $delivery->next_attempt_at = null;
+            $delivery->provider_error_code = null;
 
-            return $delivery->setRelation('inboundEvent', $inbound);
+            return $delivery;
         });
     }
 }

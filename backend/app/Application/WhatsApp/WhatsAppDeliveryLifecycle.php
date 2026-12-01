@@ -1,0 +1,107 @@
+<?php
+
+namespace App\Application\WhatsApp;
+
+use App\Application\Conversation\ConversationParticipantLock;
+use App\Models\WhatsAppMessageDelivery;
+use Carbon\CarbonInterface;
+use Closure;
+use Illuminate\Support\Facades\DB;
+use LogicException;
+
+final class WhatsAppDeliveryLifecycle
+{
+    /**
+     * Meta documents these synchronous send errors as throttling or a temporary throughput upgrade.
+     *
+     * @see https://developers.facebook.com/documentation/business-messaging/whatsapp/support/error-codes
+     */
+    private const TemporaryRejections = ['4', '80007', '130429', '131056', '131057'];
+
+    /** These errors from the send response establish rejection and need a change before retrying. */
+    private const DefinitiveRejections = ['0', '10', '100', '190', '130497', '131005', '131008', '131009',
+        '131026', '131030', '131031', '131047', '131048', '131051', '131042', '133010'];
+
+    public function __construct(private ConversationParticipantLock $participantLock) {}
+
+    public function maxAttempts(): int
+    {
+        return (int) config('whatsapp.delivery.max_attempts');
+    }
+
+    /**
+     * @template TResult
+     *
+     * @param  Closure(WhatsAppMessageDelivery): TResult  $update
+     * @return TResult
+     */
+    public function updateUnderLock(WhatsAppMessageDelivery $candidate, Closure $update): mixed
+    {
+        $inbound = $candidate->inboundEvent;
+
+        return DB::transaction(function () use ($candidate, $inbound, $update): mixed {
+            $this->participantLock->acquire($inbound->business_id, 'whatsapp', $inbound->sender_id);
+            $delivery = WhatsAppMessageDelivery::query()->lockForUpdate()->findOrFail($candidate->id);
+            $delivery->setRelation('inboundEvent', $inbound);
+            $result = $update($delivery);
+
+            if ($delivery->isDirty() && ! $delivery->save()) {
+                throw new LogicException('The WhatsApp delivery update could not be persisted.');
+            }
+
+            return $result;
+        });
+    }
+
+    public function recordSendFailure(WhatsAppMessageDelivery $delivery, ?string $code, CarbonInterface $now): void
+    {
+        $delivery->claimed_until = null;
+        $delivery->provider_error_code = $code;
+
+        if (in_array($code, self::TemporaryRejections, true)) {
+            $delivery->state = WhatsAppDeliveryState::Failed;
+            if ($delivery->attempt_count < $this->maxAttempts()) {
+                $delays = config('whatsapp.delivery.retry_delays_seconds');
+                $delay = $delays[min($delivery->attempt_count, count($delays)) - 1];
+                $delivery->next_attempt_at = $now->copy()->addSeconds($delay);
+            } else {
+                $this->markTerminal($delivery, 'retry_exhausted', $now);
+            }
+        } elseif (in_array($code, self::DefinitiveRejections, true)) {
+            $delivery->state = WhatsAppDeliveryState::Failed;
+            $this->markTerminal($delivery, 'provider_rejected', $now);
+        } else {
+            $this->markUncertain($delivery, $now);
+        }
+    }
+
+    public function expireDueState(WhatsAppMessageDelivery $delivery, CarbonInterface $now): void
+    {
+        if ($delivery->terminal_at !== null) {
+            return;
+        }
+
+        if ($delivery->state === WhatsAppDeliveryState::Sending && $delivery->claimed_until?->lte($now)) {
+            $this->markUncertain($delivery, $now);
+        } elseif ($delivery->state === WhatsAppDeliveryState::Uncertain && $delivery->uncertain_until?->lte($now)) {
+            $this->markTerminal($delivery, 'uncertainty_expired', $now);
+        } elseif ($delivery->state === WhatsAppDeliveryState::Failed && $delivery->next_attempt_at !== null
+            && $delivery->attempt_count >= $this->maxAttempts()) {
+            $this->markTerminal($delivery, 'retry_exhausted', $now);
+        }
+    }
+
+    public function markTerminal(WhatsAppMessageDelivery $delivery, string $reason, CarbonInterface $now): void
+    {
+        $delivery->next_attempt_at = null;
+        $delivery->terminal_at ??= $now;
+        $delivery->terminal_reason ??= $reason;
+    }
+
+    private function markUncertain(WhatsAppMessageDelivery $delivery, CarbonInterface $now): void
+    {
+        $delivery->state = WhatsAppDeliveryState::Uncertain;
+        $delivery->claimed_until = null;
+        $delivery->uncertain_until = $now->copy()->addSeconds((int) config('whatsapp.delivery.uncertainty_seconds'));
+    }
+}

@@ -392,7 +392,7 @@ class ConversationReconciliationTest extends TestCase
 
     private function tick(): void
     {
-        $this->artisan('schedule:run')->assertSuccessful();
+        $this->runScheduleTick();
     }
 
     /** @param array<string, mixed> $options */

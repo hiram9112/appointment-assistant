@@ -9,9 +9,7 @@ use App\Models\ConversationMessage;
 use App\Models\WhatsAppInboundEvent;
 use App\Models\WhatsAppMessageDelivery;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
 use LogicException;
-use Throwable;
 
 final class RecordWhatsAppDelivery
 {
@@ -53,15 +51,6 @@ final class RecordWhatsAppDelivery
         }
 
         $deliveryId = $delivery->id;
-        DB::afterCommit(static function () use ($deliveryId): void {
-            try {
-                event(new WhatsAppDeliveryReady($deliveryId));
-            } catch (Throwable $exception) {
-                Log::warning('WhatsApp delivery readiness could not be dispatched.', [
-                    'delivery_id' => $deliveryId,
-                    'exception_class' => $exception::class,
-                ]);
-            }
-        });
+        DB::afterCommit(static fn () => WhatsAppDeliveryReady::dispatch($deliveryId));
     }
 }

@@ -13,9 +13,9 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        $isWhatsAppInbound = fn (Request $request): bool => $request->is('api/integrations/whatsapp/inbound');
-        $middleware->trimStrings(except: [$isWhatsAppInbound]);
-        $middleware->convertEmptyStringsToNull(except: [$isWhatsAppInbound]);
+        $isWhatsAppEvent = fn (Request $request): bool => $request->is('api/integrations/whatsapp/inbound', 'api/integrations/whatsapp/status');
+        $middleware->trimStrings(except: [$isWhatsAppEvent]);
+        $middleware->convertEmptyStringsToNull(except: [$isWhatsAppEvent]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->shouldRenderJsonWhen(

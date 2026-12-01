@@ -1,0 +1,106 @@
+<?php
+
+namespace App\Application\WhatsApp;
+
+use App\Models\WhatsAppMessageDelivery;
+use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\DB;
+
+final class RecordWhatsAppDeliveryStatus
+{
+    public function __construct(private WhatsAppDeliveryLifecycle $lifecycle) {}
+
+    /** @param array{phone_number_id: string, attempt_id?: ?string, provider_message_id: string, status: string, provider_error_code?: ?string} $event */
+    public function handle(array $event): ?string
+    {
+        $phoneNumberId = $event['phone_number_id'];
+        $providerMessageId = $event['provider_message_id'];
+        $attemptId = strtolower($event['attempt_id'] ?? '');
+        $candidates = ($attemptId !== ''
+            ? WhatsAppMessageDelivery::query()->where('attempt_id', $attemptId)
+            : $this->withProviderReference($phoneNumberId, $providerMessageId))
+            ->limit(2)->get();
+
+        if ($candidates->isEmpty()) {
+            return 'unknown_reference';
+        }
+        if ($candidates->count() !== 1) {
+            return 'conflicting_reference';
+        }
+
+        return $this->lifecycle->updateUnderLock($candidates->first(), function (WhatsAppMessageDelivery $delivery) use (
+            $event, $phoneNumberId, $providerMessageId, $attemptId
+        ): ?string {
+            if ($delivery->inboundEvent->phone_number_id !== $phoneNumberId
+                || ($attemptId !== '' && $delivery->attempt_id !== $attemptId)
+                || ($attemptId === '' && $delivery->provider_message_id !== $providerMessageId)) {
+                return 'conflicting_reference';
+            }
+
+            return $this->applyEvidence($delivery, $providerMessageId, $event['status'], now(), $event['provider_error_code'] ?? null)
+                ? null : 'conflicting_reference';
+        });
+    }
+
+    /** Apply provider evidence with the participant and delivery row already locked. */
+    public function applyEvidence(
+        WhatsAppMessageDelivery $delivery,
+        string $providerMessageId,
+        string $status,
+        CarbonInterface $now,
+        ?string $code = null,
+    ): bool {
+        if ($delivery->provider_message_id !== null && $delivery->provider_message_id !== $providerMessageId) {
+            return false;
+        }
+
+        $phoneNumberId = $delivery->inboundEvent->phone_number_id;
+        // The phone number is on the inbound record. Serialize new bindings across participants within that scope.
+        DB::select("select pg_advisory_xact_lock(hashtext('whatsapp_delivery_provider_reference'), hashtext(?))", [
+            json_encode([$phoneNumberId, $providerMessageId], JSON_THROW_ON_ERROR),
+        ]);
+        if ($this->withProviderReference($phoneNumberId, $providerMessageId)->whereKeyNot($delivery->id)->exists()) {
+            return false;
+        }
+
+        if ($delivery->state === WhatsAppDeliveryState::Delivered
+            || ($status === 'sent' && $delivery->accepted_at !== null)) {
+            return true;
+        }
+
+        if ($delivery->state === WhatsAppDeliveryState::Uncertain) {
+            $this->lifecycle->expireDueState($delivery, $now);
+        }
+        $delivery->provider_message_id = $providerMessageId;
+        $delivery->claimed_until = null;
+        $delivery->next_attempt_at = null;
+        $delivery->uncertain_until = null;
+
+        if ($status === 'failed') {
+            if ($delivery->state !== WhatsAppDeliveryState::Failed || $delivery->accepted_at === null
+                || $delivery->provider_error_code === null) {
+                $delivery->provider_error_code = $code;
+            }
+            $delivery->state = WhatsAppDeliveryState::Failed;
+            $this->lifecycle->markTerminal($delivery, 'provider_delivery_failed', $now);
+        } else {
+            $delivery->state = $status === 'sent' ? WhatsAppDeliveryState::Accepted : WhatsAppDeliveryState::Delivered;
+            if ($delivery->state === WhatsAppDeliveryState::Delivered) {
+                $delivery->delivered_at = $now;
+            }
+            if ($delivery->terminal_at === null) {
+                $delivery->provider_error_code = null;
+            }
+        }
+        $delivery->accepted_at ??= $now;
+
+        return true;
+    }
+
+    private function withProviderReference(string $phoneNumberId, string $providerMessageId): Builder
+    {
+        return WhatsAppMessageDelivery::query()->where('provider_message_id', $providerMessageId)
+            ->whereRelation('inboundEvent', 'phone_number_id', $phoneNumberId);
+    }
+}
