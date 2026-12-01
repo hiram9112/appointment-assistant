@@ -18,6 +18,7 @@ use App\Application\WhatsApp\AcceptWhatsAppInboundMessage;
 use App\Application\WhatsApp\WhatsAppDeliveryReady;
 use App\Application\WhatsApp\WhatsAppDeliveryState;
 use App\Application\WhatsApp\WhatsAppInboundOutcome;
+use App\Jobs\SendWhatsAppMessage;
 use App\Models\AiTurn;
 use App\Models\Appointment;
 use App\Models\AppointmentProposal;
@@ -31,6 +32,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Queue;
 use LogicException;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
@@ -51,6 +53,7 @@ class WhatsAppMessageDeliveryTest extends TestCase
         $claim = $turns->claimNext($business, 'whatsapp', self::SenderId, leaseSeconds: 1);
         $this->travel(10)->minutes();
         $current = $turns->claimNext($business, 'whatsapp', self::SenderId);
+        Queue::fake([SendWhatsAppMessage::class]);
         $dispatchedIds = [];
         Event::listen(WhatsAppDeliveryReady::class, function (WhatsAppDeliveryReady $ready) use (&$dispatchedIds): void {
             $this->assertSame(0, DB::transactionLevel());
@@ -63,6 +66,7 @@ class WhatsAppMessageDeliveryTest extends TestCase
         $response = DB::transaction(function () use ($turns, $business, $current, $content, &$dispatchedIds): ConversationMessage {
             $response = $turns->complete($business, $current, $content);
             $this->assertSame([], $dispatchedIds);
+            Queue::assertNotPushed(SendWhatsAppMessage::class);
 
             return $response;
         });
@@ -71,6 +75,8 @@ class WhatsAppMessageDeliveryTest extends TestCase
 
         $delivery = WhatsAppMessageDelivery::sole();
         $this->assertSame([$delivery->id], $dispatchedIds);
+        Queue::assertPushedOnce(SendWhatsAppMessage::class);
+        Queue::assertPushedOn('whatsapp-delivery', SendWhatsAppMessage::class, ['deliveryId' => $delivery->id]);
         $this->assertSame(WhatsAppDeliveryState::Pending, $delivery->state);
         $this->assertSame($response->id, $delivery->assistant_message_id);
         $this->assertSame($current->turnId, $delivery->ai_turn_id);

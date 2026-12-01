@@ -10,12 +10,14 @@ use App\Application\Conversation\ReconcileConversationTurns;
 use App\Application\WhatsApp\WhatsAppDeliveryReady;
 use App\Application\WhatsApp\WhatsAppDeliveryState;
 use App\Jobs\ProcessConversationTurn;
+use App\Jobs\SendWhatsAppMessage;
 use App\Models\AiTurn;
 use App\Models\Business;
 use App\Models\ChannelIdentity;
 use App\Models\Conversation;
 use App\Models\WhatsAppInboundEvent;
 use App\Models\WhatsAppMessageDelivery;
+use Illuminate\Contracts\Queue\Queue as QueueContract;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\DB;
@@ -26,7 +28,6 @@ use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use RedisException;
-use RuntimeException;
 use Tests\TestCase;
 
 class WhatsAppInboundControllerTest extends TestCase
@@ -259,13 +260,25 @@ class WhatsAppInboundControllerTest extends TestCase
     public function test_returns_202_when_the_after_commit_delivery_handoff_fails(): void
     {
         $this->associateBusiness();
-        Event::listen(WhatsAppDeliveryReady::class, static function (): void {
-            throw new RuntimeException('Simulated dispatch failure');
+        Log::spy();
+        $queue = $this->mock(QueueContract::class);
+        Queue::shouldReceive('connection')->with(null)->once()->andReturn($queue);
+        $queue->shouldReceive('push')->once()->andReturnUsing(function (SendWhatsAppMessage $job, string $data, string $queue): never {
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertSame(WhatsAppMessageDelivery::sole()->id, $job->deliveryId);
+            $this->assertSame('whatsapp-delivery', $queue);
+
+            throw new RedisException('Connection refused');
         });
 
         $this->send(['message_type' => 'image'])->assertAccepted()->assertExactJson(['status' => 'accepted']);
 
-        $this->assertSame(WhatsAppDeliveryState::Pending, WhatsAppMessageDelivery::sole()->state);
+        $delivery = WhatsAppMessageDelivery::sole();
+        $this->assertSame(WhatsAppDeliveryState::Pending, $delivery->state);
+        $this->assertSame(0, $delivery->attempt_count);
+        Log::shouldHaveReceived('warning')->once()->with('WhatsApp delivery readiness could not be dispatched.', [
+            'delivery_id' => $delivery->id, 'exception_class' => RedisException::class,
+        ]);
         $this->send(['message_type' => 'image'])->assertOk()->assertExactJson(['status' => 'duplicate']);
     }
 

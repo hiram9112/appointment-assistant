@@ -135,6 +135,32 @@ class AiTurnConcurrencyTest extends TestCase
         $this->assertDatabaseCount('whatsapp_message_deliveries', $firstType === 'text' ? 0 : 1);
     }
 
+    public function test_concurrent_whatsapp_jobs_authorize_only_one_send(): void
+    {
+        $this->finish($this->start('whatsapp_inbound', ['message' => 'wamid.concurrent-send', 'type' => 'image']));
+        $delivery = WhatsAppMessageDelivery::sole();
+        $first = $this->start('whatsapp_send', ['delivery' => $delivery->id], 'delivery_claim');
+        $this->assertSame("locked\n", $this->line($first));
+        $second = $this->start('whatsapp_send', ['delivery' => $delivery->id]);
+        $this->assertBlocked($first, $second);
+        $this->assertSame('pending', $delivery->refresh()->state->value);
+        $this->assertSame(0, $delivery->attempt_count);
+
+        $this->release($first);
+        $this->assertSame("sending\n", $this->line($first));
+        $this->assertSame(['requests' => 0], $this->finish($second));
+        $this->assertSame('sending', $delivery->refresh()->state->value);
+        $this->assertSame(1, $delivery->attempt_count);
+        $attemptId = $delivery->attempt_id;
+
+        $this->release($first);
+        $this->assertSame(['requests' => 1], $this->finish($first));
+        $this->assertDatabaseHas('whatsapp_message_deliveries', [
+            'id' => $delivery->id, 'state' => 'accepted', 'attempt_id' => $attemptId, 'attempt_count' => 1,
+            'provider_message_id' => 'wamid.concurrent-result',
+        ]);
+    }
+
     public function test_interleaved_whatsapp_events_keep_inbound_order_even_when_replies_persist_out_of_order(): void
     {
         $first = $this->start('whatsapp_inbound', ['message' => 'wamid.text-1', 'type' => 'text'], 'whatsapp_event');
@@ -1097,6 +1123,29 @@ class AiTurnConcurrencyTest extends TestCase
                         'message_type' => $data['type'],
                         'content' => 'hello',
                     ]),
+                    'whatsapp_send' => (function () use ($data, $barrier, $wait): array {
+                        $webhook = 'https://n8n.example.test/webhook/appointment-assistant/whatsapp/send';
+                        config(['whatsapp.outbound_url' => $webhook, 'whatsapp.outbound_token' => 'test-token']);
+                        if ($barrier === 'delivery_claim') {
+                            App\Models\WhatsAppMessageDelivery::updating(fn () => $wait('locked'));
+                        }
+                        Illuminate\Support\Facades\Http::preventStrayRequests();
+                        Illuminate\Support\Facades\Http::fake([$webhook => function () use ($barrier, $wait): GuzzleHttp\Promise\PromiseInterface {
+                            if (Illuminate\Support\Facades\DB::transactionLevel() !== 0) {
+                                throw new RuntimeException('Open transport transaction');
+                            }
+                            if ($barrier === 'delivery_claim') {
+                                $wait('sending');
+                            }
+
+                            return Illuminate\Support\Facades\Http::response([
+                                'status' => 'accepted', 'provider_message_id' => 'wamid.concurrent-result',
+                            ]);
+                        }]);
+                        (new App\Jobs\SendWhatsAppMessage($data['delivery']))->handle(app(App\Application\WhatsApp\SendWhatsAppDelivery::class));
+
+                        return ['requests' => Illuminate\Support\Facades\Http::recorded()->count()];
+                    })(),
                     'claim' => $coordinator->claimNext($business, 'web', $sender),
                     'claim_finalization' => $coordinator->claimFinalizationNext($business, 'web', $sender),
                     'finalize' => (function () use ($coordinator, $business, $sender, $wait) {
