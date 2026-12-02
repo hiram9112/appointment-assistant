@@ -406,6 +406,7 @@ class AppointmentProposalsTest extends TestCase
             $message = $this->turns->complete($this->business, $this->claim, $generated);
             $this->assertSame($generated, $message->fresh()->content);
             $this->assertSame($message->id, $proposal->fresh()->confirmation_request_message_id);
+            WhatsAppText::deliverReply($message);
         } else {
             $message = $proposal->conversation->messages()->create(['role' => 'assistant', 'content' => 'Fixture response without presentation']);
             AiTurn::findOrFail($this->claim->turnId)->update([

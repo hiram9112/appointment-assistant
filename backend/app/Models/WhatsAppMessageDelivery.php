@@ -28,6 +28,8 @@ class WhatsAppMessageDelivery extends Model
             'uncertain_until' => 'immutable_datetime',
             'delivered_at' => 'immutable_datetime',
             'terminal_at' => 'immutable_datetime',
+            'terminal_handled_at' => 'immutable_datetime',
+            'terminal_blocks_successors' => 'boolean',
         ];
     }
 

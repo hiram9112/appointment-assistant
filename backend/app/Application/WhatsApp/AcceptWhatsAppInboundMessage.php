@@ -9,6 +9,7 @@ use App\Application\Conversation\ConversationOutcome;
 use App\Application\Conversation\ConversationParticipantLock;
 use App\Models\AiTurn;
 use App\Models\Business;
+use App\Models\Conversation;
 use App\Models\ConversationMessage;
 use App\Models\WhatsAppInboundEvent;
 use App\Models\WhatsAppMessageDelivery;
@@ -49,6 +50,7 @@ final class AcceptWhatsAppInboundMessage
             }
 
             $inboundMessageId = null;
+            $conversationId = null;
             $outcome = WhatsAppInboundOutcome::Accepted;
             if ($isText) {
                 $turn = $this->turns->inbound($business, 'whatsapp', $message['sender_id'], $message['message_id'], $message['content']);
@@ -57,19 +59,28 @@ final class AcceptWhatsAppInboundMessage
                 }
                 $this->assertCompletedTurnHasDelivery($turn, null);
                 $inboundMessageId = $turn->inbound_message_id;
+                $conversationId = $turn->inboundMessage->conversation_id;
                 $outcome = $turn->wasRecentlyCreated ? WhatsAppInboundOutcome::Accepted : WhatsAppInboundOutcome::Duplicate;
             } elseif (ConversationMessage::query()->where('idempotency_key', $key)->exists()) {
                 return WhatsAppInboundOutcome::ConflictingMessage;
+            } else {
+                $conversation = Conversation::query()->where('business_id', $business->id)
+                    ->where('channel', 'whatsapp')->where('sender_identity', $message['sender_id'])
+                    ->orderByDesc('last_activity_at')->orderByDesc('id')->first();
+                if ($conversation?->isActive()) {
+                    $conversationId = $conversation->id;
+                }
             }
 
             // Use the same sequence as Conversation messages so support for other formats preserves the existing text order.
             // The participant lock serializes allocation; gaps from rollbacks or assistant messages are harmless.
             $acceptanceOrder = $inboundMessageId
-                ?? DB::selectOne("SELECT nextval(pg_get_serial_sequence('conversation_messages', 'id')) AS id")->id;
+                ?? WhatsAppInboundEvent::nextParticipantOrder();
             $inbound = WhatsAppInboundEvent::query()->create([
                 'id' => $acceptanceOrder,
                 'business_id' => $business->id,
                 'inbound_message_id' => $inboundMessageId,
+                'conversation_id' => $conversationId,
                 'idempotency_key' => $key,
                 'phone_number_id' => $message['phone_number_id'],
                 'sender_id' => $message['sender_id'],

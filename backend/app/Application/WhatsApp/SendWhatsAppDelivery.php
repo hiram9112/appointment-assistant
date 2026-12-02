@@ -3,6 +3,7 @@
 namespace App\Application\WhatsApp;
 
 use App\Models\WhatsAppMessageDelivery;
+use Carbon\CarbonInterface;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -16,6 +17,7 @@ final class SendWhatsAppDelivery
         private WhatsAppDeliveryLifecycle $lifecycle,
         private N8nWhatsAppTransport $transport,
         private RecordWhatsAppDeliveryStatus $status,
+        private WhatsAppWorkEligibility $eligibility,
     ) {}
 
     public function handle(int $deliveryId): void
@@ -29,7 +31,7 @@ final class SendWhatsAppDelivery
         }
 
         $claim = $this->claim($deliveryId);
-        if ($claim === null) {
+        if ($claim === null || ! $this->canSend($claim)) {
             return;
         }
 
@@ -37,8 +39,7 @@ final class SendWhatsAppDelivery
 
         $this->lifecycle->updateUnderLock($claim, function (WhatsAppMessageDelivery $delivery) use ($claim, $result): void {
             $now = now();
-            if ($delivery->state !== WhatsAppDeliveryState::Sending || $delivery->terminal_at !== null
-                || $delivery->attempt_id !== $claim->attempt_id || ! $delivery->claimed_until?->gt($now)) {
+            if (! $this->ownsClaim($delivery, $claim, $now)) {
                 return;
             }
 
@@ -57,6 +58,23 @@ final class SendWhatsAppDelivery
         });
     }
 
+    /** Recheck a committed claim under lock, releasing the locks before the transport call. */
+    private function canSend(WhatsAppMessageDelivery $claim): bool
+    {
+        return $this->lifecycle->updateUnderLock($claim, function (WhatsAppMessageDelivery $delivery) use ($claim): bool {
+            WhatsAppChannelSuspension::lockForWork($delivery->inboundEvent->phone_number_id);
+
+            return $this->eligibility->eligibleDeliveries(WhatsAppMessageDelivery::query()->whereKey($delivery->id))->exists()
+                && $this->ownsClaim($delivery, $claim, now());
+        });
+    }
+
+    private function ownsClaim(WhatsAppMessageDelivery $delivery, WhatsAppMessageDelivery $claim, CarbonInterface $now): bool
+    {
+        return $delivery->state === WhatsAppDeliveryState::Sending && $delivery->terminal_at === null
+            && $delivery->attempt_id === $claim->attempt_id && $delivery->claimed_until?->gt($now);
+    }
+
     private function claim(int $deliveryId): ?WhatsAppMessageDelivery
     {
         $maxAttempts = $this->lifecycle->maxAttempts();
@@ -68,7 +86,9 @@ final class SendWhatsAppDelivery
 
         return $this->lifecycle->updateUnderLock($candidate, function (WhatsAppMessageDelivery $delivery) use ($maxAttempts): ?WhatsAppMessageDelivery {
             $now = now();
-            if (! WhatsAppMessageDelivery::query()->whereKey($delivery->id)->readyToSend($now, $maxAttempts)->exists()) {
+            WhatsAppChannelSuspension::lockForWork($delivery->inboundEvent->phone_number_id);
+            if (! $this->eligibility->eligibleDeliveries(WhatsAppMessageDelivery::query()
+                ->whereKey($delivery->id)->readyToSend($now, $maxAttempts))->exists()) {
                 return null;
             }
 

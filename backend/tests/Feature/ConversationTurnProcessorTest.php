@@ -76,6 +76,8 @@ class ConversationTurnProcessorTest extends TestCase
         $answer = $this->process();
 
         ConversationAgent::assertPrompted(function (AgentPrompt $prompt) use ($description): bool {
+            /** @var ConversationAgent $agent */
+            $agent = $prompt->agent;
             $context = $this->runtimeContext($prompt);
             $expected = app(BusinessContextBuilder::class)->handle($this->business);
             $this->assertSame('2026-10-31T20:30:00-04:00', $context['operation_time']);
@@ -91,7 +93,7 @@ class ConversationTurnProcessorTest extends TestCase
                 CheckAvailabilityTool::class, RegisterCustomerTool::class, GetCustomerAppointmentsTool::class,
                 PrepareCreateAppointmentTool::class, PrepareRescheduleAppointmentTool::class,
                 PrepareCancelAppointmentTool::class, ConfirmAppointmentProposalTool::class,
-            ], array_map(fn ($tool): string => $tool::class, [...$prompt->agent->tools()]));
+            ], array_map(fn ($tool): string => $tool::class, [...$agent->tools()]));
             $this->assertSame('openai', $prompt->provider->name());
             $this->assertSame('test-model', $prompt->model);
 
@@ -199,7 +201,10 @@ class ConversationTurnProcessorTest extends TestCase
             } else {
                 $this->turns->inbound($business, $channel, $sender, '1', "Question {$index}");
             }
-            $this->processor->processNext($business, $channel, $sender);
+            $reply = $this->processor->processNext($business, $channel, $sender);
+            if ($channel === 'whatsapp') {
+                WhatsAppText::deliverReply($reply);
+            }
         }
         foreach ($participants as $index => [$business, $channel, $sender]) {
             if ($channel === 'whatsapp') {

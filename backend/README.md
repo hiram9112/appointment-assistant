@@ -183,6 +183,56 @@ WHERE id = 123;
 Use scheduled reconciliation for recovery; resetting attempt counts, editing
 claims, or replaying Appointment writes can bypass safeguards.
 
+### Inspect WhatsApp incidents and resume a suspended integration
+
+Use the PostgreSQL connection for the affected backend. This query shows the
+original incident, whether Conversation interruption has committed, and the
+authoritative Appointment outcome when the failed reply belongs to a confirming
+turn. It does not expose message text or participant identifiers.
+
+```sql
+SELECT d.id AS delivery_id, e.business_id, e.phone_number_id, e.conversation_id,
+       d.ai_turn_id, d.attempt_id, d.state, d.provider_error_code, d.terminal_reason,
+       d.terminal_at, d.terminal_handled_at, d.delivered_at,
+       CASE
+           WHEN outcome.id IS NOT NULL THEN 'appointment_result'
+           WHEN request.id IS NOT NULL THEN 'confirmation_request'
+           WHEN d.ai_turn_id IS NULL THEN 'unsupported_message_reply'
+           ELSE 'informational_reply'
+       END AS reply_kind,
+       outcome.result->>'outcome' AS appointment_outcome,
+       outcome.result->'appointment'->>'id' AS appointment_id
+FROM whatsapp_message_deliveries AS d
+JOIN whatsapp_inbound_events AS e ON e.id = d.inbound_event_id
+LEFT JOIN appointment_proposals AS outcome ON outcome.confirming_turn_id = d.ai_turn_id
+LEFT JOIN appointment_proposals AS request ON request.confirmation_request_message_id = d.assistant_message_id
+WHERE d.terminal_at IS NOT NULL AND d.terminal_reason <> 'conversation_interrupted'
+ORDER BY d.terminal_at DESC, d.id DESC
+LIMIT 100;
+```
+
+An empty `terminal_handled_at` means scheduled reconciliation still needs to
+finish the interruption. `uncertainty_expired` means the provider outcome was
+unknown at the deadline. Later provider evidence can update the delivery state
+and timestamps; the original incident and interruption remain recorded.
+If an Appointment committed before its reply could be saved, inspect
+`appointment_proposals.result` for the affected Conversation. That result is
+the recorded outcome of the confirming turn.
+
+Inspect `whatsapp_channel_suspensions` for the affected phone-number ID, error
+code, and triggering delivery ID. Correlated Meta errors `190`, `131031`, and
+`133010` suspend work for the corresponding phone number. Repair and verify the
+provider credentials, account, or phone-number configuration before resuming.
+**[Developer]** From `backend/`, using the affected environment, run:
+
+```bash
+php artisan whatsapp:resume '<phone_number_id>' --no-interaction
+```
+
+The next scheduler ticks recover eligible work for that phone number. Work
+already closed by an interruption is not replayed; a new inbound message can
+start a fresh Conversation.
+
 ## Tests
 
 Run the backend test suite:

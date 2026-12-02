@@ -106,8 +106,12 @@ final class ConversationTurnProcessor
                 $context['active_proposal'] = [
                     ...$active->structuredDetails(),
                     'confirmation_response_is_later' => $active->confirmation_request_message_id !== null
-                        && $turn->inbound_message_id > $active->confirmation_request_message_id,
+                        && $this->confirmations->isLaterConfirmation($conversation, $turn, $active->confirmation_request_message_id),
                 ];
+                if ($conversation->channel === 'whatsapp' && $active->state === AppointmentProposalState::Pending
+                    && ! $context['active_proposal']['confirmation_response_is_later']) {
+                    $context['fresh_confirmation_required'] = true;
+                }
             }
             $proposal = $this->proposals->recover($business, $claim);
             if ($proposal instanceof AppointmentProposal && $proposal->state === AppointmentProposalState::Prepared) {

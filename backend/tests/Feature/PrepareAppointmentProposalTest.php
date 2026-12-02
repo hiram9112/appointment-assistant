@@ -452,6 +452,7 @@ class PrepareAppointmentProposalTest extends TestCase
         $proposal = AppointmentProposal::sole();
         $before = $proposal->getAttributes();
         $this->assertSame(AppointmentProposalState::Prepared, $proposal->state);
+        $this->assertIsArray($tool);
         $this->assertProposalDetails($tool, $proposal);
         if ($toolClass === PrepareCreateAppointmentTool::class) {
             $this->appointment();
@@ -580,7 +581,7 @@ class PrepareAppointmentProposalTest extends TestCase
     {
         $this->create();
         $old = AppointmentProposal::sole();
-        $this->turns->complete($this->business, $this->claim, 'Confirm?');
+        WhatsAppText::deliverReply($this->turns->complete($this->business, $this->claim, 'Confirm?'));
         WhatsAppText::accept($this->business, 'sender', '2', 'Instead at 14:00');
         try {
             $this->turns->processNext($this->business, 'whatsapp', 'sender', function (AiTurnClaim $claim): string {
@@ -737,6 +738,8 @@ class PrepareAppointmentProposalTest extends TestCase
     private function assertRecoveryContext(AppointmentProposal $proposal): void
     {
         ConversationAgent::assertPrompted(function (AgentPrompt $prompt) use ($proposal): bool {
+            /** @var ConversationAgent $agent */
+            $agent = $prompt->agent;
             $this->assertSame(1, preg_match('/<runtime_context>\n(.*)\n<\/runtime_context>$/s', $prompt->agent->instructions(), $matches));
             $context = json_decode($matches[1], true, flags: JSON_THROW_ON_ERROR);
             $expected = $proposal->fresh()->structuredDetails();
@@ -745,8 +748,8 @@ class PrepareAppointmentProposalTest extends TestCase
             $this->assertStringContainsString('Compose a new explicit confirmation question', $prompt->agent->instructions());
             $this->assertStringContainsString('natural, concise, professional Spanish', $prompt->agent->instructions());
             $this->assertStringContainsString('Do not prepare a replacement or recheck availability', $prompt->agent->instructions());
-            $this->assertContains(CheckAvailabilityTool::class, array_map(fn ($tool): string => $tool::class, [...$prompt->agent->tools()]));
-            $this->assertContains(PrepareCreateAppointmentTool::class, array_map(fn ($tool): string => $tool::class, [...$prompt->agent->tools()]));
+            $this->assertContains(CheckAvailabilityTool::class, array_map(fn ($tool): string => $tool::class, [...$agent->tools()]));
+            $this->assertContains(PrepareCreateAppointmentTool::class, array_map(fn ($tool): string => $tool::class, [...$agent->tools()]));
 
             return true;
         });

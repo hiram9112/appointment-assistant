@@ -50,7 +50,7 @@ final class ProcessConversationTurn implements ShouldQueue
             expectedConversationId: $conversation->id,
         );
 
-        if ($result instanceof ConversationMessage && AiTurn::query()
+        if ($result instanceof ConversationMessage && $conversation->channel !== 'whatsapp' && AiTurn::query()
             ->where('state', AiTurnState::Pending)
             ->whereRelation('inboundMessage', 'conversation_id', $conversation->id)
             ->exists()) {

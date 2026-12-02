@@ -35,6 +35,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
 use LogicException;
 use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class WhatsAppMessageDeliveryTest extends TestCase
@@ -233,7 +234,7 @@ class WhatsAppMessageDeliveryTest extends TestCase
         $business = Business::factory()->create();
         [$proposalClaim, $proposal, $appointment] = $this->prepareCancellation($business);
         $turns = app(AiTurnCoordinator::class);
-        $turns->complete($business, $proposalClaim, '¿Confirmas la cancelación?');
+        WhatsAppText::deliverReply($turns->complete($business, $proposalClaim, '¿Confirmas la cancelación?'));
         $this->acceptText($business, 'wamid.confirm', 'Sí');
         config(['conversation.processing.max_attempts' => 1]);
         $confirmations = app(ConfirmAppointmentProposal::class);
@@ -281,7 +282,7 @@ class WhatsAppMessageDeliveryTest extends TestCase
         $business = Business::factory()->create();
         $this->acceptText($business, 'wamid.ledger');
         $turns = app(AiTurnCoordinator::class);
-        $turns->complete($business, $turns->claimNext($business, 'whatsapp', self::SenderId), 'Reply');
+        WhatsAppText::deliverReply($turns->complete($business, $turns->claimNext($business, 'whatsapp', self::SenderId), 'Reply'));
         $delivery = WhatsAppMessageDelivery::sole();
         $this->acceptText($business, 'wamid.second');
         $turns->complete($business, $turns->claimNext($business, 'whatsapp', self::SenderId), 'Second reply');

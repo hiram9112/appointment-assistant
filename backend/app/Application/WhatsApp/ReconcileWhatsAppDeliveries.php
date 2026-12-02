@@ -14,11 +14,19 @@ final class ReconcileWhatsAppDeliveries
     public function __construct(
         private WhatsAppDeliveryLifecycle $lifecycle,
         private N8nWhatsAppTransport $transport,
+        private InterruptWhatsAppConversation $interrupt,
+        private WhatsAppWorkEligibility $eligibility,
     ) {}
 
     public function __invoke(): void
     {
         $batchSize = (int) config('whatsapp.delivery.reconciliation_batch_size');
+        $unhandled = WhatsAppMessageDelivery::query()->with('inboundEvent')
+            ->whereNotNull('terminal_at')->whereNull('terminal_handled_at')
+            ->orderBy('id')->limit($batchSize)->get();
+        foreach ($unhandled as $delivery) {
+            $this->interrupt->handle($delivery);
+        }
         $this->expireDueStates($batchSize, now());
 
         if ($this->transport->isConfigured()) {
@@ -52,7 +60,7 @@ final class ReconcileWhatsAppDeliveries
         $cycle = Cache::get(self::CycleKey);
         $afterId = $cycle['after'] ?? 0;
         $throughId = $cycle['through'] ?? (int) WhatsAppMessageDelivery::query()->max('id');
-        $ids = WhatsAppMessageDelivery::query()->readyToSend(now(), $this->lifecycle->maxAttempts())
+        $ids = $this->eligibility->eligibleDeliveries(WhatsAppMessageDelivery::query()->readyToSend(now(), $this->lifecycle->maxAttempts()))
             ->where('id', '>', $afterId)->where('id', '<=', $throughId)
             ->orderBy('id')->limit($batchSize)->pluck('id');
 

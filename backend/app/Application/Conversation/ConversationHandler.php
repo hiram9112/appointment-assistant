@@ -42,7 +42,7 @@ final class ConversationHandler
                 ->where('channel', $channel)->where('sender_identity', $senderIdentity)
                 ->orderByDesc('last_activity_at')->orderByDesc('id')->lockForUpdate()->first();
             $now = now();
-            if (! $conversation || $conversation->last_activity_at->lte($now->copy()->subSeconds((int) config('conversation.inactivity_seconds')))) {
+            if ($conversation === null || ! $conversation->isActive()) {
                 $conversation = Conversation::query()->create([
                     'business_id' => $business->getKey(), 'channel' => $channel,
                     'sender_identity' => $senderIdentity, 'last_activity_at' => $now,

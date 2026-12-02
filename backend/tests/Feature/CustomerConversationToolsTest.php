@@ -133,7 +133,7 @@ class CustomerConversationToolsTest extends TestCase
     {
         $result = $this->invokeTool($this->registration(), ['first_name' => 'Ana', 'last_name' => 'García']);
         $old = $this->conversation();
-        $this->turns->complete($this->business, $this->claim, 'Welcome');
+        WhatsAppText::deliverReply($this->turns->complete($this->business, $this->claim, 'Welcome'));
         Carbon::setTestNow(now()->addHours(12));
         WhatsAppText::accept($this->business, 'sender', '2', 'Hello again');
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');

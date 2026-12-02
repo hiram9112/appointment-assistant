@@ -205,6 +205,25 @@ class SendWhatsAppMessageTest extends TestCase
         ]);
     }
 
+    public function test_a_claim_that_expires_before_the_http_request_does_not_send(): void
+    {
+        $this->freezeTime();
+        $delivery = $this->createUnsupportedReply();
+        WhatsAppMessageDelivery::updating(function (WhatsAppMessageDelivery $delivery): void {
+            if ($delivery->state === WhatsAppDeliveryState::Sending) {
+                DB::afterCommit(fn () => $this->travelTo($delivery->claimed_until));
+            }
+        });
+        Http::fake([self::Webhook => Http::response(['status' => 'accepted', 'provider_message_id' => 'wamid.EXPIRED'])]);
+
+        $this->runJob($delivery->id);
+
+        Http::assertNothingSent();
+        $this->assertDatabaseHas('whatsapp_message_deliveries', [
+            'id' => $delivery->id, 'state' => 'sending', 'attempt_count' => 1, 'provider_message_id' => null,
+        ]);
+    }
+
     #[TestWith(['whatsapp.outbound_url', 'http://n8n.example.test/webhook/send'])]
     #[TestWith(['whatsapp.outbound_token', null])]
     public function test_incomplete_or_insecure_transport_configuration_leaves_the_delivery_pending(string $key, ?string $value): void

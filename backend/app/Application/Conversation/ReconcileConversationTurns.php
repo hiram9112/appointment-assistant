@@ -2,6 +2,7 @@
 
 namespace App\Application\Conversation;
 
+use App\Application\WhatsApp\WhatsAppWorkEligibility;
 use App\Jobs\ProcessConversationTurn;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Cache;
@@ -10,6 +11,8 @@ use Illuminate\Support\Facades\DB;
 final class ReconcileConversationTurns
 {
     private const CycleKey = 'conversation:reconcile:scan-cycle';
+
+    public function __construct(private WhatsAppWorkEligibility $whatsAppEligibility) {}
 
     /** Discover work without taking a claim. The worker rechecks eligibility under the participant lock. */
     public function __invoke(): void
@@ -20,17 +23,13 @@ final class ReconcileConversationTurns
         $cycle = Cache::get(self::CycleKey);
         $afterId = $cycle['after'] ?? 0;
         $throughId = $cycle['through'] ?? (int) DB::table('ai_turns')->max('inbound_message_id');
-        $batch = DB::table('ai_turns')
+        $batch = $this->whatsAppEligibility->eligibleTurns(DB::table('ai_turns')
             ->join('conversation_messages as inbound', 'inbound.id', '=', 'ai_turns.inbound_message_id')
             ->join('conversations', 'conversations.id', '=', 'inbound.conversation_id')
             ->where('inbound.id', '>', $afterId)
             ->where('inbound.id', '<=', $throughId)
             ->whereIn('ai_turns.state', $unfinished)
-            ->whereNotExists(fn (Builder $query) => $query->from('conversations as newer')
-                ->whereColumn('newer.business_id', 'conversations.business_id')
-                ->whereColumn('newer.channel', 'conversations.channel')
-                ->whereColumn('newer.sender_identity', 'conversations.sender_identity')
-                ->whereRaw('(newer.last_activity_at, newer.id) > (conversations.last_activity_at, conversations.id)'))
+            ->whereNotExists($this->whatsAppEligibility->newerConversation(...))
             ->whereNotExists(fn (Builder $query) => $query->from('conversation_messages as earlier')
                 ->join('ai_turns as earlier_turn', 'earlier_turn.inbound_message_id', '=', 'earlier.id')
                 ->whereColumn('earlier.conversation_id', 'inbound.conversation_id')
@@ -38,7 +37,7 @@ final class ReconcileConversationTurns
                 ->whereIn('earlier_turn.state', $unfinished))
             ->where(fn (Builder $query) => $query->whereNull('ai_turns.next_attempt_at')->orWhere('ai_turns.next_attempt_at', '<=', $now))
             ->where(fn (Builder $query) => $query->whereNull('ai_turns.claimed_until')->orWhere('ai_turns.claimed_until', '<=', $now))
-            ->where(fn (Builder $query) => $this->applyInterruptedAttemptBackoff($query, $now))
+            ->where(fn (Builder $query) => $this->applyInterruptedAttemptBackoff($query, $now)))
             ->orderBy('inbound.id')
             ->limit($batchSize)
             ->get(['inbound.id', 'inbound.conversation_id']);

@@ -67,6 +67,13 @@ After success with no active proposal, "Sí, otra vez." needs acknowledgement an
 INSTRUCTIONS;
         }
 
+        if ($this->runtimeContext['fresh_confirmation_required'] ?? false) {
+            $rules .= <<<'INSTRUCTIONS'
+
+For this WhatsApp turn, delivery of the pending confirmation question before the current message has not been established. If the Customer is trying to confirm that proposal, prepare it again with the matching Prepare tool and ask a fresh explicit confirmation question. Do not execute it or treat this message as confirmation. If the confirmation tool returns confirmation_required with fresh_proposal, use those saved details to ask the new question without preparing again.
+INSTRUCTIONS;
+        }
+
         if (isset($this->runtimeContext['prepared_proposal'])) {
             $rules .= <<<'INSTRUCTIONS'
 

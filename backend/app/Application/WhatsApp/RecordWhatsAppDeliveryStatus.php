@@ -2,14 +2,19 @@
 
 namespace App\Application\WhatsApp;
 
+use App\Models\WhatsAppInboundEvent;
 use App\Models\WhatsAppMessageDelivery;
 use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use LogicException;
 
 final class RecordWhatsAppDeliveryStatus
 {
-    public function __construct(private WhatsAppDeliveryLifecycle $lifecycle) {}
+    public function __construct(
+        private WhatsAppDeliveryLifecycle $lifecycle,
+        private WhatsAppChannelSuspension $suspension,
+    ) {}
 
     /** @param array{phone_number_id: string, attempt_id?: ?string, provider_message_id: string, status: string, provider_error_code?: ?string} $event */
     public function handle(array $event): ?string
@@ -78,6 +83,9 @@ final class RecordWhatsAppDeliveryStatus
         $delivery->uncertain_until = null;
 
         if ($status === 'failed') {
+            if ($delivery->terminal_at === null) {
+                $this->suspension->suspendForFailure($delivery, $code);
+            }
             if ($delivery->state !== WhatsAppDeliveryState::Failed || $delivery->accepted_at === null
                 || $delivery->provider_error_code === null) {
                 $delivery->provider_error_code = $code;
@@ -85,9 +93,13 @@ final class RecordWhatsAppDeliveryStatus
             $delivery->state = WhatsAppDeliveryState::Failed;
             $this->lifecycle->markTerminal($delivery, 'provider_delivery_failed', $now);
         } else {
+            if ($delivery->accepted_at === null && $delivery->terminal_at === null) {
+                $this->associateWaitingConversation($delivery->inboundEvent);
+            }
             $delivery->state = $status === 'sent' ? WhatsAppDeliveryState::Accepted : WhatsAppDeliveryState::Delivered;
             if ($delivery->state === WhatsAppDeliveryState::Delivered) {
                 $delivery->delivered_at = $now;
+                $delivery->delivery_evidence_order = WhatsAppInboundEvent::nextParticipantOrder();
             }
             if ($delivery->terminal_at === null) {
                 $delivery->provider_error_code = null;
@@ -96,6 +108,21 @@ final class RecordWhatsAppDeliveryStatus
         $delivery->accepted_at ??= $now;
 
         return true;
+    }
+
+    /** A standalone unsupported reply and any text already waiting behind it share a Conversation. */
+    private function associateWaitingConversation(WhatsAppInboundEvent $event): void
+    {
+        if ($event->inbound_message_id !== null || $event->conversation_id !== null) {
+            return;
+        }
+
+        $conversationId = WhatsAppInboundEvent::query()->where('business_id', $event->business_id)
+            ->where('sender_id', $event->sender_id)->where('id', '>', $event->id)
+            ->whereNotNull('inbound_message_id')->orderBy('id')->value('conversation_id');
+        if ($conversationId !== null && ! $event->update(['conversation_id' => $conversationId])) {
+            throw new LogicException('The WhatsApp reply could not be associated with its waiting Conversation.');
+        }
     }
 
     private function withProviderReference(string $phoneNumberId, string $providerMessageId): Builder

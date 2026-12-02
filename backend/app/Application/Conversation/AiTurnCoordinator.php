@@ -3,6 +3,7 @@
 namespace App\Application\Conversation;
 
 use App\Application\WhatsApp\RecordWhatsAppDelivery;
+use App\Application\WhatsApp\WhatsAppWorkEligibility;
 use App\Jobs\ProcessConversationTurn;
 use App\Models\AiTurn;
 use App\Models\AppointmentProposal;
@@ -28,6 +29,7 @@ final class AiTurnCoordinator
         private ConversationHandler $conversations,
         private ConversationParticipantLock $lock,
         private RecordWhatsAppDelivery $whatsAppDeliveries,
+        private WhatsAppWorkEligibility $whatsAppEligibility,
     ) {}
 
     /** Atomically persist an S10 inbound message and its one logical AI turn. */
@@ -79,7 +81,7 @@ final class AiTurnCoordinator
             $this->lock->acquire($business->id, $channel, $senderIdentity);
             $conversations = $this->participant($business, $channel, $senderIdentity);
             $current = (clone $conversations)->orderByDesc('last_activity_at')->orderByDesc('id')->first();
-            if (! $current) {
+            if (! $current || $current->interrupted_at !== null) {
                 return AiTurnOutcome::Idle;
             }
             if ($expectedConversationId !== null && $current->id !== $expectedConversationId) {
@@ -102,6 +104,9 @@ final class AiTurnCoordinator
             $turn = $turns->orderBy('inbound_message_id')->lockForUpdate()->first();
             if (! $turn) {
                 return AiTurnOutcome::Idle;
+            }
+            if ($channel === 'whatsapp' && ! $this->whatsAppEligibility->canProcess($current, $turn->inbound_message_id)) {
+                return AiTurnOutcome::NotDue;
             }
             if (in_array($turn->state, [AiTurnState::Processing, AiTurnState::ResolvingFailure], true) && $turn->claimed_until->isFuture()) {
                 return AiTurnOutcome::Busy;
@@ -206,7 +211,7 @@ final class AiTurnCoordinator
             throw new LogicException('The assistant response could not be accepted.');
         }
         if ($fallback) {
-            $this->abandonProposals($conversation);
+            AppointmentProposals::invalidateUnexecuted([$conversation->id]);
         } elseif ($proposal?->state === AppointmentProposalState::Prepared) {
             $proposal->update([
                 'state' => AppointmentProposalState::Pending,
@@ -256,12 +261,15 @@ final class AiTurnCoordinator
             if ($turn->state !== AiTurnState::ResolvingFailure) {
                 return AiTurnOutcome::NotEligible;
             }
-            $this->abandonProposals($conversation);
+            AppointmentProposals::invalidateUnexecuted([$conversation->id]);
             if (! $turn->update([
                 'state' => AiTurnState::ClosedWithoutResponse, 'terminal_at' => now(), 'terminal_reason' => $reason,
                 'claim_token' => null, 'claimed_until' => null, 'next_attempt_at' => null,
             ])) {
                 throw new LogicException('The terminal disposition could not be persisted.');
+            }
+            if ($conversation->channel === 'whatsapp') {
+                $this->whatsAppEligibility->releaseAfterCommit($conversation->business_id, $conversation->sender_identity);
             }
 
             return $turn;
@@ -349,6 +357,12 @@ final class AiTurnCoordinator
 
                 return AiTurnOutcome::Superseded;
             }
+            if ($current->interrupted_at !== null) {
+                return AiTurnOutcome::StaleAttempt;
+            }
+            if ($conversation->channel === 'whatsapp' && ! $this->whatsAppEligibility->canProcess($current, $turn->inbound_message_id)) {
+                return AiTurnOutcome::NotDue;
+            }
 
             return $operation($turn, $current);
         });
@@ -374,17 +388,6 @@ final class AiTurnCoordinator
             'exception_class' => $exception === null ? null : $exception::class,
         ];
         $turn->diagnostics = $diagnostics;
-    }
-
-    private function abandonProposals(Conversation $conversation): void
-    {
-        $proposals = AppointmentProposal::query()->where('conversation_id', $conversation->id)
-            ->whereIn('state', [AppointmentProposalState::Prepared, AppointmentProposalState::Pending])->lockForUpdate()->get();
-        foreach ($proposals as $proposal) {
-            if (! $proposal->update(['state' => AppointmentProposalState::Rejected])) {
-                throw new LogicException('The abandoned proposal could not be invalidated.');
-            }
-        }
     }
 
     private function participant(Business $business, string $channel, string $senderIdentity): Builder

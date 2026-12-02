@@ -64,13 +64,14 @@ class ConversationEmergencyResponseTest extends TestCase
         $this->assertNull($proposal->confirmation_request_message_id);
         $this->assertNull($proposal->confirming_turn_id);
         ConversationAgent::assertNeverPrompted();
+        WhatsAppText::deliverReply($turn->fresh()->assistantMessage);
         $later = $this->inbound('later');
 
         foreach ([$premature, $later] as $affirmative) {
             $claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
             $this->assertSame($affirmative->id, $claim->turnId);
             $this->assertSame(['status' => 'no_pending_proposal'], app(ConfirmAppointmentProposal::class)->handle($this->business, $claim, true));
-            $this->turns->complete($this->business, $claim, 'No hay una propuesta pendiente.');
+            WhatsAppText::deliverReply($this->turns->complete($this->business, $claim, 'No hay una propuesta pendiente.'));
         }
         $this->assertSame('confirmed', Appointment::sole()->status);
         $this->assertDatabaseCount('appointment_audits', 0);
@@ -87,7 +88,9 @@ class ConversationEmergencyResponseTest extends TestCase
         $this->travel(1)->second();
         ConversationAgent::fake(['Respuesta siguiente'])->preventStrayPrompts();
 
-        $this->assertSame(self::NeutralResponse, $this->process()->content);
+        $reply = $this->process();
+        $this->assertSame(self::NeutralResponse, $reply->content);
+        WhatsAppText::deliverReply($reply);
         $this->assertSame($customer->id, $first->inboundMessage->conversation->fresh()->customer_id);
         $this->assertSame(AiTurnState::Pending, $later->fresh()->state);
         $this->assertSame('Respuesta siguiente', $this->process()->content);

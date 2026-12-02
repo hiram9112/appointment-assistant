@@ -22,7 +22,12 @@ final class WhatsAppDeliveryLifecycle
     private const DefinitiveRejections = ['0', '10', '100', '190', '130497', '131005', '131008', '131009',
         '131026', '131030', '131031', '131047', '131048', '131051', '131042', '133010'];
 
-    public function __construct(private ConversationParticipantLock $participantLock) {}
+    public function __construct(
+        private ConversationParticipantLock $participantLock,
+        private WhatsAppChannelSuspension $suspension,
+        private InterruptWhatsAppConversation $interrupt,
+        private WhatsAppWorkEligibility $eligibility,
+    ) {}
 
     public function maxAttempts(): int
     {
@@ -42,11 +47,16 @@ final class WhatsAppDeliveryLifecycle
         return DB::transaction(function () use ($candidate, $inbound, $update): mixed {
             $this->participantLock->acquire($inbound->business_id, 'whatsapp', $inbound->sender_id);
             $delivery = WhatsAppMessageDelivery::query()->lockForUpdate()->findOrFail($candidate->id);
-            $delivery->setRelation('inboundEvent', $inbound);
             $result = $update($delivery);
 
             if ($delivery->isDirty() && ! $delivery->save()) {
                 throw new LogicException('The WhatsApp delivery update could not be persisted.');
+            }
+
+            if ($delivery->wasChanged('terminal_at') && $delivery->terminal_handled_at === null) {
+                DB::afterCommit(fn () => $this->interrupt->handle($delivery));
+            } elseif ($delivery->wasChanged('accepted_at') && $delivery->terminal_at === null) {
+                $this->eligibility->releaseAfterCommit($inbound->business_id, $inbound->sender_id);
             }
 
             return $result;
@@ -69,6 +79,7 @@ final class WhatsAppDeliveryLifecycle
             }
         } elseif (in_array($code, self::DefinitiveRejections, true)) {
             $delivery->state = WhatsAppDeliveryState::Failed;
+            $this->suspension->suspendForFailure($delivery, $code);
             $this->markTerminal($delivery, 'provider_rejected', $now);
         } else {
             $this->markUncertain($delivery, $now);
@@ -94,6 +105,9 @@ final class WhatsAppDeliveryLifecycle
     public function markTerminal(WhatsAppMessageDelivery $delivery, string $reason, CarbonInterface $now): void
     {
         $delivery->next_attempt_at = null;
+        if ($delivery->terminal_at === null) {
+            $delivery->terminal_blocks_successors = $delivery->accepted_at === null;
+        }
         $delivery->terminal_at ??= $now;
         $delivery->terminal_reason ??= $reason;
     }

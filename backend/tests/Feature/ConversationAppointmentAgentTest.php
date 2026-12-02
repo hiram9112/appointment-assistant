@@ -275,12 +275,15 @@ class ConversationAppointmentAgentTest extends TestCase
         $question = $this->process();
         $this->assertSame('confirmation_required', $this->toolResult('ConfirmAppointmentProposalTool')['status']);
         ConversationAgent::fake([$this->toolCall('ConfirmAppointmentProposalTool', ['decision' => 'confirm']), 'Necesito que confirmes después de la pregunta.'])->preventStrayPrompts();
-        $this->process();
+        $freshQuestion = $this->process();
         $this->assertSame('confirmation_required', $this->toolResult('ConfirmAppointmentProposalTool')['status']);
         ConversationAgent::assertPrompted(fn (AgentPrompt $prompt): bool => $prompt->prompt === 'Sí, antes de recibir la pregunta.'
             && $this->context($prompt)['active_proposal']['confirmation_response_is_later'] === false);
         $this->assertDatabaseCount('appointments', 0);
-        $this->assertSame($question->id, AppointmentProposal::sole()->confirmation_request_message_id);
+        $this->assertSame(AppointmentProposalState::Rejected, AppointmentProposal::query()
+            ->where('confirmation_request_message_id', $question->id)->sole()->state);
+        $this->assertSame($freshQuestion->id, AppointmentProposal::query()
+            ->where('state', AppointmentProposalState::Pending)->sole()->confirmation_request_message_id);
         $this->inbound('Ahora sí, confirmo.');
         ConversationAgent::fake([
             $this->toolCall('ConfirmAppointmentProposalTool', ['decision' => 'confirm']),
@@ -664,7 +667,7 @@ class ConversationAppointmentAgentTest extends TestCase
         $origin = $this->inbound('¿Qué citas tengo?');
         $claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
         $private = 'Tu consulta privada con Laura es el 1 de febrero a las once.';
-        $this->turns->complete($this->business, $claim, $private);
+        WhatsAppText::deliverReply($this->turns->complete($this->business, $claim, $private));
         $this->assertNull($origin->inboundMessage->conversation->customer_id);
         ChannelIdentity::query()->where('customer_id', $customer->id)->update(['customer_id' => Customer::factory()->create()->id]);
         $turn = $this->inbound('Repite mis citas.');
@@ -918,7 +921,12 @@ class ConversationAppointmentAgentTest extends TestCase
 
     private function process(): ConversationMessage|AiTurnOutcome
     {
-        return app(ConversationTurnProcessor::class)->processNext($this->business, 'whatsapp', 'sender');
+        $result = app(ConversationTurnProcessor::class)->processNext($this->business, 'whatsapp', 'sender');
+        if ($result instanceof ConversationMessage) {
+            WhatsAppText::deliverReply($result);
+        }
+
+        return $result;
     }
 
     /** @return array<string, mixed> */

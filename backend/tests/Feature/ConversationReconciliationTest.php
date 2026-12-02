@@ -24,6 +24,7 @@ use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Queue\Events\JobQueueing;
+use Illuminate\Queue\RedisQueue;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Queue;
@@ -49,6 +50,7 @@ class ConversationReconciliationTest extends TestCase
             'cache.default' => 'redis',
             'cache.prefix' => $queueName.':',
         ]);
+        /** @var RedisQueue $redis */
         $redis = Queue::connection('redis');
         $rejectPush = true;
         Event::listen(JobQueueing::class, function () use (&$rejectPush): void {
@@ -100,6 +102,7 @@ class ConversationReconciliationTest extends TestCase
             'conversation.processing.max_attempts' => 3,
             'conversation.processing.retry_delays_seconds' => [30, 120],
         ]);
+        /** @var RedisQueue $redis */
         $redis = Queue::connection('redis');
         $business = Business::factory()->create();
         $customer = Customer::factory()->create();
@@ -174,6 +177,7 @@ class ConversationReconciliationTest extends TestCase
             $this->assertSame(0, $affirmative->fresh()->attempt_count);
             ConversationAgent::assertPromptedTimes(3);
 
+            WhatsAppText::deliverReply($turn->assistantMessage);
             ConversationAgent::fake([
                 new ToolCall('confirm', 'ConfirmAppointmentProposalTool', ['decision' => 'confirm']),
                 'No hay una propuesta pendiente.',

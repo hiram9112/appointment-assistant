@@ -30,6 +30,7 @@ use App\Models\WhatsAppInboundEvent;
 use App\Models\WhatsAppMessageDelivery;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
+use Illuminate\Queue\RedisQueue;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
@@ -71,7 +72,9 @@ class AiTurnConcurrencyTest extends TestCase
             proc_close($worker['process']);
         }
         if ($this->redisQueue !== null) {
-            Queue::connection('redis')->clear($this->redisQueue);
+            /** @var RedisQueue $redis */
+            $redis = Queue::connection('redis');
+            $redis->clear($this->redisQueue);
         }
         parent::tearDown();
     }
@@ -161,6 +164,67 @@ class AiTurnConcurrencyTest extends TestCase
         ]);
     }
 
+    #[TestWith(['after_delivery_claim', 'claimed', 0])]
+    #[TestWith(['during_delivery_send', 'sending', 1])]
+    public function test_whatsapp_interruption_fences_a_committed_claim_before_or_during_the_send(
+        string $barrier, string $signal, int $requests,
+    ): void {
+        $turns = app(AiTurnCoordinator::class);
+        $turn = WhatsAppText::accept($this->business, 'sender', 'wamid.first', 'Hola');
+        $claim = $turns->claimNext($this->business, 'whatsapp', 'sender');
+        $turns->complete($this->business, $claim, '¿En qué puedo ayudar?');
+        $first = WhatsAppMessageDelivery::sole();
+        $this->assertSame(['requests' => 1], $this->finish($this->start('whatsapp_send', ['delivery' => $first->id])));
+        $first->refresh();
+
+        $this->finish($this->start('whatsapp_inbound', ['message' => 'wamid.dependent', 'type' => 'image']));
+        $dependent = WhatsAppMessageDelivery::query()->whereKeyNot($first->id)->sole();
+        $worker = $this->start('whatsapp_send', ['delivery' => $dependent->id, 'provider_message_id' => 'wamid.dependent-result'], $barrier);
+        $this->assertSame("$signal\n", $this->line($worker));
+        $this->assertSame('sending', $dependent->refresh()->state->value);
+        $attemptId = $dependent->attempt_id;
+        $this->assertNotNull($attemptId);
+
+        $interruption = $this->start('whatsapp_status', [
+            'phone_number_id' => '100', 'attempt_id' => $first->attempt_id, 'provider_message_id' => $first->provider_message_id,
+            'status' => 'failed', 'provider_error_code' => '131026',
+        ]);
+        $this->assertSame(['rejection' => null], $this->finish($interruption));
+        $this->assertNotNull($turn->inboundMessage->conversation->interrupted_at);
+        $this->assertNotNull($dependent->refresh()->terminal_handled_at);
+        $this->assertNull($dependent->claimed_until);
+
+        $this->release($worker);
+        $this->assertSame(['requests' => $requests], $this->finish($worker));
+        $this->assertDatabaseHas('whatsapp_message_deliveries', [
+            'id' => $dependent->id, 'state' => 'uncertain', 'terminal_reason' => 'conversation_interrupted',
+            'attempt_id' => $attemptId, 'attempt_count' => 1, 'provider_message_id' => null,
+        ]);
+    }
+
+    public function test_a_committed_whatsapp_claim_does_not_send_after_the_channel_is_suspended(): void
+    {
+        $this->finish($this->start('whatsapp_inbound', ['message' => 'wamid.waiting', 'type' => 'image']));
+        $waiting = WhatsAppMessageDelivery::sole();
+        $worker = $this->start('whatsapp_send', ['delivery' => $waiting->id], 'after_delivery_claim');
+        $this->assertSame("claimed\n", $this->line($worker));
+        $attemptId = $waiting->refresh()->attempt_id;
+        $this->assertNotNull($attemptId);
+
+        $this->finish($this->start('whatsapp_inbound', ['message' => 'wamid.other', 'type' => 'image', 'sender' => 'other']));
+        $other = WhatsAppMessageDelivery::query()->whereKeyNot($waiting->id)->sole();
+        $suspension = $this->start('whatsapp_send', ['delivery' => $other->id, 'error_code' => '131031']);
+        $this->assertSame(['requests' => 1], $this->finish($suspension));
+        $this->assertDatabaseHas('whatsapp_channel_suspensions', ['phone_number_id' => '100', 'delivery_id' => $other->id]);
+
+        $this->release($worker);
+        $this->assertSame(['requests' => 0], $this->finish($worker));
+        $this->assertDatabaseHas('whatsapp_message_deliveries', [
+            'id' => $waiting->id, 'state' => 'sending', 'terminal_at' => null,
+            'attempt_id' => $attemptId, 'attempt_count' => 1, 'provider_message_id' => null,
+        ]);
+    }
+
     #[TestWith(['after_delivery_claim', 'claimed'])]
     #[TestWith(['after_delivery_send', 'recording'])]
     public function test_reconciliation_of_an_interrupted_whatsapp_send_does_not_authorize_another_send(string $barrier, string $signal): void
@@ -242,7 +306,12 @@ class AiTurnConcurrencyTest extends TestCase
 
         $turns = app(AiTurnCoordinator::class);
         $firstClaim = $turns->claimNext($this->business, 'whatsapp', 'sender');
-        $turns->complete($this->business, $firstClaim, 'First reply');
+        $firstReply = $turns->complete($this->business, $firstClaim, 'First reply');
+        $this->assertSame(AiTurnOutcome::NotDue, $turns->claimNext($this->business, 'whatsapp', 'sender'));
+        WhatsAppText::deliverReply($firstReply);
+        $this->assertSame(AiTurnOutcome::NotDue, $turns->claimNext($this->business, 'whatsapp', 'sender'));
+        $unsupported = WhatsAppMessageDelivery::query()->whereRelation('inboundEvent', 'message_id', 'wamid.image-2')->sole();
+        $this->assertSame(['requests' => 1], $this->finish($this->start('whatsapp_send', ['delivery' => $unsupported->id])));
         $lastClaim = $turns->claimNext($this->business, 'whatsapp', 'sender');
         $turns->complete($this->business, $lastClaim, 'Last reply');
 
@@ -795,6 +864,46 @@ class AiTurnConcurrencyTest extends TestCase
         $this->assertDatabaseCount('appointment_audits', 1);
     }
 
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_terminal_failure_serializes_with_an_authorized_appointment_write(bool $writeFirst): void
+    {
+        $coordinator = app(AiTurnCoordinator::class);
+        WhatsAppText::accept($this->business, 'sender', 'informational', 'Hola');
+        $claim = $coordinator->claimNext($this->business, 'whatsapp', 'sender');
+        $coordinator->complete($this->business, $claim, '¿En qué puedo ayudar?');
+        $delivery = WhatsAppMessageDelivery::sole();
+        $this->assertSame(['requests' => 1], $this->finish($this->start('whatsapp_send', ['delivery' => $delivery->id])));
+        $delivery->refresh();
+        [$confirming, $proposal, $appointment] = $this->confirmation();
+        $event = [
+            'phone_number_id' => '100', 'attempt_id' => $delivery->attempt_id, 'provider_message_id' => $delivery->provider_message_id,
+            'status' => 'failed', 'provider_error_code' => '131026',
+        ];
+
+        if ($writeFirst) {
+            $first = $write = $this->start('confirm_proposal', $this->claimData($confirming), 'execution');
+            $this->assertSame("locked\n", $this->line($first));
+            $second = $failure = $this->start('whatsapp_status', $event);
+        } else {
+            $first = $failure = $this->start('whatsapp_status', $event, 'terminal');
+            $this->assertSame("locked\n", $this->line($first));
+            $second = $write = $this->start('confirm_proposal', $this->claimData($confirming));
+        }
+        $this->assertBlocked($first, $second);
+        $this->release($first);
+        $result = $this->finish($write);
+        $this->assertSame(['rejection' => null], $this->finish($failure));
+
+        $this->assertSame($writeFirst ? 'completed' : 'not_authorized', $result['status']);
+        $this->assertSame($writeFirst ? 'cancelled' : 'confirmed', $appointment->refresh()->status);
+        $this->assertSame($writeFirst ? $result : null, $proposal->refresh()->result);
+        $this->assertDatabaseCount('appointment_audits', (int) $writeFirst);
+        $this->assertSame(AiTurnState::ClosedWithoutResponse, AiTurn::findOrFail($confirming->turnId)->state);
+        $this->assertNotNull($delivery->refresh()->terminal_handled_at);
+        $this->assertSame(AiTurnOutcome::StaleAttempt, $coordinator->complete($this->business, $confirming, 'Stale reply'));
+    }
+
     public function test_identity_reassignment_cannot_transfer_ownership_through_registration_waiting_on_execution(): void
     {
         [$claim, $proposal, $appointment] = $this->confirmation();
@@ -1041,7 +1150,7 @@ class AiTurnConcurrencyTest extends TestCase
         $claim = $coordinator->claimNext($this->business, 'whatsapp', $sender);
         $result = app(PrepareAppointmentProposal::class)->handle($this->business, $claim, AppointmentProposalOperation::Cancel, ['appointment_id' => $appointment->id]);
         $this->assertSame('prepared', $result['status']);
-        $coordinator->complete($this->business, $claim, '¿Confirmas la cancelación?');
+        WhatsAppText::deliverReply($coordinator->complete($this->business, $claim, '¿Confirmas la cancelación?'));
         WhatsAppText::accept($this->business, $sender, '2', 'Sí');
 
         return [
@@ -1112,6 +1221,11 @@ class AiTurnConcurrencyTest extends TestCase
               }
             if ($barrier === 'execution') {
                 App\Models\AppointmentAudit::created(fn () => $wait('locked'));
+            }
+            if ($barrier === 'terminal') {
+                App\Models\WhatsAppMessageDelivery::updating(function (App\Models\WhatsAppMessageDelivery $delivery) use ($wait): void {
+                    if ($delivery->isDirty('terminal_at')) { $wait('locked'); }
+                });
             }
             try {
                 $data = json_decode($argv[3], true, flags: JSON_THROW_ON_ERROR);
@@ -1188,6 +1302,7 @@ class AiTurnConcurrencyTest extends TestCase
                         'message_type' => $data['type'],
                         'content' => 'hello',
                     ]),
+                    'whatsapp_status' => ['rejection' => app(App\Application\WhatsApp\RecordWhatsAppDeliveryStatus::class)->handle($data)],
                     'whatsapp_send' => (function () use ($data, $barrier, $wait): array {
                         $webhook = 'https://n8n.example.test/webhook/appointment-assistant/whatsapp/send';
                         config(['whatsapp.outbound_url' => $webhook, 'whatsapp.outbound_token' => 'test-token']);
@@ -1215,14 +1330,14 @@ class AiTurnConcurrencyTest extends TestCase
                             if (Illuminate\Support\Facades\DB::transactionLevel() !== 0) {
                                 throw new RuntimeException('Open transport transaction');
                             }
-                            if ($barrier === 'delivery_claim') {
+                            if (in_array($barrier, ['delivery_claim', 'during_delivery_send'], true)) {
                                 $wait('sending');
                             }
 
                              return Illuminate\Support\Facades\Http::response(isset($data['error_code']) ? [
                                  'status' => 'rejected', 'provider_error_code' => $data['error_code'],
                              ] : [
-                                'status' => 'accepted', 'provider_message_id' => 'wamid.concurrent-result',
+                                 'status' => 'accepted', 'provider_message_id' => $data['provider_message_id'] ?? 'wamid.concurrent-result',
                             ]);
                         }]);
                         (new App\Jobs\SendWhatsAppMessage($data['delivery']))->handle(app(App\Application\WhatsApp\SendWhatsAppDelivery::class));

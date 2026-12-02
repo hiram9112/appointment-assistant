@@ -18,6 +18,7 @@ final class RecordWhatsAppDelivery
         $inbound = WhatsAppInboundEvent::query()->find($turn->inbound_message_id);
         if ($inbound === null
             || $inbound->inbound_message_id !== $turn->inbound_message_id
+            || $inbound->conversation_id !== $conversation->id
             || $inbound->message_type !== 'text'
             || $inbound->business_id !== $conversation->business_id
             || $inbound->sender_id !== $conversation->sender_identity
