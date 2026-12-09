@@ -1,6 +1,6 @@
 # S13 — WhatsApp transport through n8n
 
-**Status:** Active  
+**Status:** Done — accepted by the Developer on December 9, 2026, with [three explicit exceptions](#accepted-residual-limitations).<br>
 **Depends on:** S10, S11, S12, S12A  
 **Covers:** FR-08; FR-14; BR-07
 
@@ -992,7 +992,7 @@ The Developer observed both `from` and `from_user_id` on inbound messages and co
 
 ### Integration runbook
 
-The [n8n runbook](../../../../integrations/n8n/README.md) records the reproducible import and configuration steps, local services and HTTPS routing, Meta credential diagnosis and replacement, and inbound replay procedure. The repository workflow definitions remain inactive and sanitized. Keep live integration restricted to controlled verification until Task 8.
+The [n8n runbook](../../../../integrations/n8n/README.md) records the reproducible import and configuration steps, local services and HTTPS routing, Meta credential diagnosis and replacement, and inbound replay procedure. The repository workflow definitions remain inactive and sanitized.
 
 ## Acceptance criteria
 
@@ -1053,6 +1053,8 @@ The Developer chose to retain successful and failed inbound executions on the de
 
 # Task 8 — Runtime integration and final verification
 
+**Status:** Complete — the Developer completed the live smoke test, approved the development runtime, and accepted the residual limitations documented below.
+
 ## Goal
 
 Verify the complete asynchronous WhatsApp interaction and recovery path.
@@ -1075,7 +1077,7 @@ Verify the complete asynchronous WhatsApp interaction and recovery path.
 - Conversation ordering and confirmation safety remain enforced.
 - Terminal failures preserve authoritative Business state and produce actionable incidents.
 - Required runtime and automated verification passes.
-- Outstanding Task 1 limitations affecting security, identity and recovery are resolved before final acceptance.
+- Original criterion: Outstanding Task 1 limitations affecting security, identity and recovery are resolved before final acceptance. The Developer approved the three [documented exceptions](#accepted-residual-limitations) to this criterion.
 
 ## Automated verification
 
@@ -1091,53 +1093,85 @@ Run and report:
 - Complete backend test suite.
 - Mandatory formatting, linting and other applicable repository checks.
 
-Do not weaken existing tests to satisfy S13.
+Do not weaken existing tests to satisfy S13 or make live provider calls during ordinary automated test execution.
+
+### Latest automated results
+
+- Complete backend suite: 947 tests passed, with 9,602 assertions. Existing regression tests were preserved.
+- All 16 focused tests for the WhatsApp presentation correction and all six n8n workflow tests passed.
+- Pint, Composer lint and validation, and `git diff --check` passed.
+- The Composer dependency audit passed during the preceding Task 8 verification.
+
+### Local runtime verification
+
+- The [backend runbook](../../../../backend/README.md#redis-workers-and-scheduler)
+  documents the two independent Redis workers, the timing chain and incident
+  inspection. The Developer approved the existing development configuration:
+  both workers, the 30-second WhatsApp reconciliation cadence, the unchanged
+  60-second Conversation reconciliation cadence, and the documented timeout,
+  claim and retry policies.
+- `WhatsAppRuntimeTest` runs both Redis workers against PostgreSQL with faked AI
+  and n8n responses. It observes delivery reconciliation at `:00` and `:30`,
+  while S12A Conversation reconciliation runs only at `:00`. It verifies
+  prior delivery evidence for a cancellation request, scheduled recovery from a
+  temporary send rejection, and terminal uncertainty after transport loss.
+  Replaying the confirmation and the delivery Job leaves one committed
+  cancellation and one audit, with no additional send.
+- `php artisan schedule:list --no-interaction` showed the two configured
+  cadences, and the dedicated Composer worker command started successfully
+  against an isolated, empty Redis queue.
+- The review against FR-08, FR-14, BR-07 and the applicable ADRs found that
+  Conversation continuity and Appointment authorization remain in Laravel,
+  registration uses the persistent channel identity with optional contact
+  phone, and transport recovery uses PostgreSQL state independently of the
+  Appointment operation. The n8n workflow remains responsible for provider
+  transport only.
 
 ## Live verification [Developer]
 
-Using the Meta test number and authorized test recipients:
+On December 9, 2026, the Developer verified the following using the Meta test number and authorized test recipients:
 
-1. Verify real inbound messages and outbound responses.
-2. Query Business information, Services and availability.
-3. Register a new Customer, including optional phone refusal.
-4. Create an Appointment through explicit confirmation.
-5. Retrieve, reschedule and cancel Appointments.
-6. Verify Conversation continuity and returning Customer identity.
-7. Send an unsupported message and receive the deterministic response.
-8. Exercise consecutive messages and response ordering.
-9. Exercise a controlled transport interruption and recovery scenario.
-10. Inspect a terminal delivery incident and verify preservation of a committed Appointment and its audit.
-11. Verify the committed workflow definitions match the tested integration.
+- The Business name, address, operating hours, Services, prices and durations matched PostgreSQL records. Availability ranges returned through WhatsApp matched the authoritative `CheckAvailabilityTool` results.
+- A new Customer was registered with a null contact phone and associated with a persistent WhatsApp BSUID.
+- Appointment creation, retrieval, rescheduling and cancellation worked through WhatsApp. No Appointment was created or modified before explicit confirmation. All three Appointment proposals completed with the correct persisted outcomes, and the same Appointment ID was preserved throughout its lifecycle.
+- Exactly three corresponding audit records were created: `created`, `rescheduled` and `cancelled`, all attributed to the Customer with source `whatsapp`.
+- Conversation continuity was preserved. After inactivity expiration was simulated by adjusting `last_activity_at` in the development database, a new Conversation recognized the existing Customer without duplicating the Customer or ChannelIdentity.
+- An unsupported audio message received the deterministic text-only response. The ledger showed a standalone delivery without an AI turn, and the dedicated automated regression passed.
+- Three consecutive messages received their corresponding responses in FIFO order.
+- All 17 inspected deliveries were delivered on their first attempt, with correlation identifiers and acceptance and delivery timestamps present, and no terminal failures.
+- Observed successful n8n outbound execution durations fit the configured HTTP budgets. Execution #134 completed in 859 ms.
 
-### Outstanding Task 1 checks
+### WhatsApp presentation correction
 
-Complete or confirm the following during controlled integration verification:
+Live verification identified a presentation issue with Markdown-style formatting in WhatsApp replies. `ConversationAgent` now receives channel-specific instructions to generate natural plain-text replies without Markdown emphasis or decorative formatting. The correction was technically reviewed and approved. Automated verification confirmed that the instructions apply to WhatsApp prompts only. A live Services reply was clean and readable, with correct factual details.
 
-- Verify the phone-first path and callback correlation with an authorized real test recipient. Verify the BSUID-only path with deterministic tests and live where the environment permits. Record any remaining BSUID-only delivery or identity-scope limitation explicitly and bring it to the Developer for final acceptance.
-- Confirm that valid provider notifications are processed and unsigned, incorrectly signed or modified notifications cannot reach Laravel.
-- Verify authenticated HTTPS communication in both directions using the definitive interfaces.
-- Verify actual webhook acknowledgement timing relative to execution persistence, bounded inbound forwarding retries, production failed-execution retention and representative process-interruption behavior.
-- Demonstrate manual forwarding recovery against Laravel and safe replay of already accepted messages and status events without duplicate application effects or direct outbound provider-send replay.
+The correction is prompt guidance. No output formatter, sanitizer or transport normalization was introduced, so formatting is not guaranteed deterministically.
 
-Report an integration blocker if the approved authentication, identity or recoverability requirements cannot be satisfied. Do not treat a deferred or unavailable verification as successful.
+### Reused verification evidence
 
-Use deterministic failure injection for provider failure scenarios that cannot be safely or reliably reproduced live.
+The Developer confirmed that neither deployed workflow had been manually modified since Task 7. Final acceptance reuses the [Task 7 evidence](#execution-results--2026-12-09) for deployed workflow verification, including signature checks, authenticated HTTPS, phone-based delivery and callback correlation.
 
-Do not perform live provider calls during ordinary automated test execution.
+Transport interruption and recovery, duplicate processing, channel suspension, controlled resumption, and preservation of committed Appointment operations and audits were accepted using the recorded Task 7 results and deterministic automated tests, including the runtime test described above. These failure scenarios were not repeated during the Task 8 live smoke test.
 
-Report any unavailable verification or unresolved provider limitation explicitly.
+### Accepted residual limitations
+
+The Developer explicitly accepted the following unresolved limitations as exceptions to the original Task 8 criterion requiring resolution before final acceptance. They remain open before the corresponding production guarantees can be established:
+
+1. **BSUID-only outbound addressing:** Successful live delivery remains unverified. Previous live attempts returned Meta error `131030`, whose cause remains unconfirmed. Phone-based transport is verified, and BSUID remains the canonical participant identity.
+2. **Inbound execution durability:** Recovery of retained n8n executions is verified. Durable recovery during the potential window between Meta acknowledgement and durable n8n execution persistence is not guaranteed.
+3. **System User access token:** The current token is accepted for development. The minimum production permissions remain undetermined.
 
 ### Developer actions
 
-- **[Developer]** Review and approve runtime configuration.
-- **[Developer]** Complete the bounded real-provider smoke test.
-- **[Developer]** Review and accept S13.
+- **Completed by the Developer:** Approved the runtime configuration, completed the bounded real-provider smoke test, and accepted S13 with the documented exceptions.
 - **[Developer]** Update the corresponding roadmap status.
 - **[Developer]** Control Git commits and repository history.
 
 ---
 
 ## 4. Slice acceptance
+
+The Developer accepted S13 on December 9, 2026, subject to the [explicit exceptions above](#accepted-residual-limitations).
 
 S13 is complete when:
 

@@ -29,7 +29,7 @@ final class ConversationTurnProcessor
     public function processNext(
         Business $business, string $channel, string $senderIdentity, int $leaseSeconds = 300, ?int $expectedConversationId = null,
     ): ConversationMessage|AiTurnOutcome {
-        $result = $this->turns->processNext($business, $channel, $senderIdentity, function (AiTurnClaim $claim) use ($business): string {
+        $result = $this->turns->processNext($business, $channel, $senderIdentity, function (AiTurnClaim $claim) use ($business, $channel): string {
             $executionContext = $this->executionContext($business, $claim);
             if ($executionContext instanceof AiTurnOutcome) {
                 throw new LogicException('The claimed turn is no longer authorized.');
@@ -59,6 +59,7 @@ final class ConversationTurnProcessor
                         ConfirmAppointmentProposalTool::class,
                     ],
                 ),
+                channel: $channel,
             )->withMessages($this->history->completedTurns($completed))
                 ->prompt($claim->inboundMessage->content)->text;
         }, $leaseSeconds, $expectedConversationId);

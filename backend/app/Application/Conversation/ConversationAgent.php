@@ -19,6 +19,7 @@ final class ConversationAgent implements Agent, HasTools
         private array $runtimeContext,
         private CheckAvailabilityTool $availabilityTool,
         private array $appointmentTools = [],
+        private ?string $channel = null,
     ) {}
 
     public function instructions(): string
@@ -90,6 +91,14 @@ INSTRUCTIONS;
 For this retried turn, appointment_operation_result is the authoritative durable outcome already persisted for this confirming turn, not a prepared action or prior model prose.
 Communicate that stored outcome in natural, concise, professional Spanish. A completed result is already committed; do not execute it again or recheck availability to decide whether it succeeded.
 Report rejected outcomes accurately, and describe unchanged rescheduling as no change, not a new rescheduling. Use the saved Appointment details even if current catalogue or Appointment state has since changed.
+INSTRUCTIONS;
+        }
+
+        if ($this->channel === 'whatsapp') {
+            $rules .= <<<'INSTRUCTIONS'
+
+For WhatsApp, write every reply as a natural plain-text message. Do not use Markdown, bold, italics, or decorative formatting. Do not use single or double asterisks for emphasis.
+Use natural punctuation, paragraphs, line breaks, and simple readable lists when helpful. Preserve factual details and meaningful punctuation in Business data.
 INSTRUCTIONS;
         }
 

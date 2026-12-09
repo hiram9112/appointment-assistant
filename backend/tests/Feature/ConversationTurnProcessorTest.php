@@ -106,6 +106,22 @@ class ConversationTurnProcessorTest extends TestCase
         $this->assertDatabaseCount('appointments', 0);
     }
 
+    public function test_only_whatsapp_prompts_require_plain_text_replies(): void
+    {
+        WhatsAppText::accept($this->business, 'sender', '1', 'Consulta de WhatsApp');
+        $this->inbound('1', 'Consulta web');
+        ConversationAgent::fake(['Respuesta de WhatsApp', 'Respuesta web'])->preventStrayPrompts();
+
+        $this->processor->processNext($this->business, 'whatsapp', 'sender');
+        $this->process();
+
+        $plainTextRule = 'Do not use Markdown, bold, italics, or decorative formatting.';
+        ConversationAgent::assertPrompted(fn (AgentPrompt $prompt): bool => $prompt->prompt === 'Consulta de WhatsApp'
+            && str_contains($prompt->agent->instructions(), $plainTextRule));
+        ConversationAgent::assertPrompted(fn (AgentPrompt $prompt): bool => $prompt->prompt === 'Consulta web'
+            && ! str_contains($prompt->agent->instructions(), $plainTextRule));
+    }
+
     public function test_agent_receives_availability_preconditions_and_clarification_examples(): void
     {
         $this->inbound('1', 'Can I have a massage with Claudia?');

@@ -14,8 +14,7 @@ Customer identity, Conversation processing, delivery state and retries.
   `3`, No Operation `1`, Wait `1.1`, and Respond to Webhook `1.5`.
 - **Meta:** official WhatsApp Cloud API, Graph `v27.0` for sending and the WABA
   subscription check. Use the Developer test WABA, test number and authorized
-  test recipients. Keep both workflows restricted to controlled verification
-  until Task 8.
+  test recipients for controlled development verification.
 - The native trigger registers the App webhook for `whatsapp_business_account`
   and subscribes to `messages`; it handles the callback challenge with its
   node ID as the verify token. Use the production callback for the controlled
@@ -110,10 +109,10 @@ The working token has these permissions:
 - `whatsapp_business_manage_events`
 - `manage_app_solution`
 
-This is the verified permission set. The minimum production permission set
-has not been established. Meta errors `10` and `190` occurred during setup;
-the precise causes of all intermediate failures were not independently
-isolated.
+The Developer accepted this token for development. The minimum production
+permission set has not been established. Meta errors `10` and `190` occurred
+during setup; the precise causes of all intermediate failures were not
+independently isolated.
 
 A token with no scheduled expiration can still be revoked or invalidated.
 For a credential failure:
@@ -141,14 +140,18 @@ separate terminals:
 
 ```bash
 php artisan serve --host=127.0.0.1 --port=8000
-php artisan queue:work redis --queue=default
-php artisan queue:work redis --queue=whatsapp-delivery
-php artisan schedule:work
+composer dev:worker
+composer dev:whatsapp-worker
+composer dev:scheduler
 ```
 
 Both workers are required: `default` processes Conversations and
 `whatsapp-delivery` processes outbound sends. The Developer confirmed that
 outbound deliveries stayed pending with only the `default` worker running.
+Check the scheduler with `php artisan schedule:list`: WhatsApp delivery
+reconciliation runs every 30 seconds; Conversation reconciliation runs every
+minute. See the [backend timing table](../../backend/README.md#whatsapp-delivery-timings)
+for the worker, Redis reservation, claim and retry limits.
 
 For development, reuse the SSH reverse tunnel from Task 1. For example, with
 Laravel listening locally on `127.0.0.1:8000` and a host-side Caddy on the VPS:
@@ -312,9 +315,11 @@ Run `node --test integrations/n8n/workflows.test.cjs` from the repository root.
 The tests exercise the committed node code and connections with synthetic
 events and responses.
 
-The Developer completed controlled verification on the existing instance.
-See the [Task 7 evidence and automated verification status](../../docs/plans/v1/slices/S13-whatsapp-transport.md#task-7--n8n-workflows-and-integration-documentation).
-Keep the integration restricted to controlled verification until Task 8.
+The Developer accepted S13 for development after the
+[Task 8 live smoke test](../../docs/plans/v1/slices/S13-whatsapp-transport.md#live-verification-developer).
+See the [reused Task 7 workflow evidence](../../docs/plans/v1/slices/S13-whatsapp-transport.md#execution-results--2026-12-09)
+and the [accepted residual limitations](../../docs/plans/v1/slices/S13-whatsapp-transport.md#accepted-residual-limitations)
+that remain open for production.
 
 For reproducing the controlled checks on the existing instance:
 
@@ -322,10 +327,11 @@ For reproducing the controlled checks on the existing instance:
    subscriptions. In controlled verification, send an unsigned POST, a POST
    with a wrong signature and a correctly signed synthetic POST to the n8n
    production callback. Calculate HMAC-SHA256 with the App Secret over the
-   exact bytes sent and pass it as `X-Hub-Signature-256: sha256=<hex>`. Only
-   the correctly signed body should produce forwarding; also verify a real
-   Meta test notification. An HTTP acknowledgement alone is not evidence that
-   n8n authenticated the POST.
+   exact bytes sent and pass it as `X-Hub-Signature-256: sha256=<hex>`. Also
+   change the synthetic body after signing it and verify that the original
+   signature no longer works. Only the correctly signed body should produce
+   forwarding; verify a real Meta test notification as well. An HTTP
+   acknowledgement alone is not evidence that n8n authenticated the POST.
 2. From the n8n environment, POST `{}` as JSON to both actual HTTPS Laravel
    endpoints. With `Accept: application/json`, missing or wrong credentials
    should return `401`; the correct credential should reach validation and
@@ -333,8 +339,10 @@ For reproducing the controlled checks on the existing instance:
    webhook rejects missing or wrong credentials (`403` on the Task 1
    baseline) and that authorized `{}` returns `400` with no Graph call.
 3. Verify batched events, a transient forwarding failure, and a deliberately
-   failed production execution followed by safe replay. Check retained
-   execution data and interruption recovery before using the workflow live.
+   failed production execution followed by safe replay of messages and statuses.
+   Record when the trigger acknowledges relative to durable execution storage.
+   Check retained execution data and interruption recovery, and record any
+   remaining loss window.
 4. With an authorized test recipient inside the customer-service window,
    verify that an inbound message containing both identifiers produces one
    outbound request with `to`, a `wamid` response, and a status callback

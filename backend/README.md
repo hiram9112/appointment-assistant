@@ -100,31 +100,34 @@ Start the Laravel development server from `backend/`:
 php artisan serve
 ```
 
-### Conversation worker and scheduler
+### Redis workers and scheduler
 
-After running the backend migrations, start one worker and one scheduler in
-separate terminals from `backend/`:
+After running the backend migrations, start these processes in separate
+terminals from `backend/`:
 
 ```bash
-composer dev:worker     # php artisan queue:work redis --timeout=240 --tries=1
-composer dev:scheduler  # php artisan schedule:work
+composer dev:worker          # Conversation queue (default unless REDIS_QUEUE is set)
+composer dev:whatsapp-worker # whatsapp-delivery queue
+composer dev:scheduler       # Both reconciliation tasks
 ```
 
-For WhatsApp development, follow the [WhatsApp local runtime instructions](../integrations/n8n/README.md#local-development-runtime).
-The integration requires both the `default` Conversation worker and a
-dedicated `whatsapp-delivery` worker, plus the scheduler and development HTTPS
-tunnel.
+For WhatsApp, run both workers and follow the [n8n runbook](../integrations/n8n/README.md#local-development-runtime)
+to configure the workflows and development HTTPS tunnel.
+The [S13 runtime approval](../docs/plans/v1/slices/S13-whatsapp-transport.md#local-runtime-verification)
+covers this development setup and the reconciliation, timeout, claim and retry
+settings below.
 
 The CLI PHP runtime needs `pdo_pgsql`, `redis`, and `pcntl`. Use the same `.env`
-for inbound processing, the worker, and the scheduler. Keep
+for inbound processing, the workers, and the scheduler. Keep
 `QUEUE_CONNECTION=redis` and `CACHE_STORE=redis`, and point `DB_*`, `REDIS_HOST`
 and `REDIS_PORT` at the local Compose services. If you set `REDIS_QUEUE`,
-dispatchers and the worker must use the same queue name. For live generation,
-set `OPENAI_API_KEY` with `AI_PROVIDER=openai`; automated tests fake the provider.
+use a name distinct from `whatsapp-delivery` and use the same value across the
+backend processes. For live generation, set `OPENAI_API_KEY` with
+`AI_PROVIDER=openai`; automated tests fake the provider.
 After changing `.env` or backend code, clear any cached configuration
-(`php artisan config:clear`) and restart the worker and scheduler processes.
+(`php artisan config:clear`) and restart the workers and scheduler.
 
-| Runtime boundary | Default |
+| Conversation runtime boundary | Default |
 | --- | --- |
 | AI SDK timeout per provider request | 60 seconds |
 | Entire conversation Job and local worker timeout | 240 seconds |
@@ -149,12 +152,39 @@ Normal processing stops at exhaustion. Finalization can accept a deterministic
 reply from the turn's verified Appointment result, or a neutral reply if there
 is no result. Finalization does not call the model.
 
+### WhatsApp delivery timings
+
+| WhatsApp runtime boundary | Default |
+| --- | --- |
+| n8n HTTP Request to Meta Graph API | 20 seconds; one request per authorized attempt |
+| Laravel HTTP request to n8n | 10 seconds to connect, 30 seconds total; no HTTP retry |
+| Delivery Job and dedicated worker timeout | 240 seconds; one execution per Job payload |
+| Shared Redis reservation (`REDIS_QUEUE_RETRY_AFTER`) | 270 seconds |
+| PostgreSQL delivery claim lease | 300 seconds |
+| `WHATSAPP_DELIVERY_MAX_ATTEMPTS` | 3, including the initial attempt |
+| `WHATSAPP_DELIVERY_RETRY_DELAYS_SECONDS` | 30 seconds, then 120 seconds after a proven temporary rejection |
+| `WHATSAPP_DELIVERY_UNCERTAINTY_SECONDS` | 180 seconds from entry into `uncertain`; no automatic resend |
+| `WHATSAPP_DELIVERY_RECONCILIATION_BATCH_SIZE` | Up to 100 records per reconciliation phase, every 30 seconds |
+
+Keep the Graph request and n8n/proxy overhead within Laravel's 30-second HTTP
+budget. The local outbound limits are `20 < 30 < 240 < 270 < 300` seconds:
+Graph request, Laravel HTTP, Job/worker, Redis reservation, then delivery
+claim. Verify the deployed proxy and n8n return path fit that budget and do not
+automatically retry the outbound POST. The scheduler requeues eligible work
+from PostgreSQL; an expired `sending` claim becomes `uncertain` even if the
+worker may have stopped before calling n8n. The next eligible scan applies
+the persisted retry or uncertainty deadline; the deadlines do not guarantee
+an exact dispatch time.
+
 ### Inspect and troubleshoot recovery
 
-From `backend/`, use `php artisan schedule:list` to check the schedule and
-`php artisan schedule:run` to run one due tick. Keep the worker running to
-consume the queued work. `php artisan queue:failed` lists failed Laravel Job
-deliveries; the authoritative turn state and attempt budget are in `ai_turns`.
+From `backend/`, `php artisan schedule:list` should show `conversation:reconcile`
+every minute and `whatsapp:delivery:reconcile` every 30 seconds. When run
+manually, `php artisan schedule:run` keeps running through the current minute
+to handle the sub-minute repeat. Keep the workers running to consume the
+queued work. `php artisan queue:failed` lists failed Laravel Job deliveries;
+inspect `ai_turns` or `whatsapp_message_deliveries` for the durable state and
+attempt budget.
 
 Inspect a turn in the relevant PostgreSQL database. For the local development
 database, run `docker compose exec postgres psql -U appointment_assistant -d appointment_assistant`
@@ -193,11 +223,15 @@ claims, or replaying Appointment writes can bypass safeguards.
 Use the PostgreSQL connection for the affected backend. This query shows the
 original incident, whether Conversation interruption has committed, and the
 authoritative Appointment outcome when the failed reply belongs to a confirming
-turn. It does not expose message text or participant identifiers.
+turn. To inspect an active delivery or correlate an n8n execution, replace the
+`WHERE` clause with a filter on `d.id`, `d.attempt_id` or `d.provider_message_id`.
+The query does not expose message text or participant identifiers.
 
 ```sql
 SELECT d.id AS delivery_id, e.business_id, e.phone_number_id, e.conversation_id,
-       d.ai_turn_id, d.attempt_id, d.state, d.provider_error_code, d.terminal_reason,
+       d.ai_turn_id, d.attempt_id, d.provider_message_id, d.state, d.attempt_count,
+       d.claimed_until, d.next_attempt_at, d.uncertain_until, d.accepted_at,
+       d.provider_error_code, d.terminal_reason,
        d.terminal_at, d.terminal_handled_at, d.delivered_at,
        CASE
            WHEN outcome.id IS NOT NULL THEN 'appointment_result'
@@ -224,10 +258,24 @@ If an Appointment committed before its reply could be saved, inspect
 `appointment_proposals.result` for the affected Conversation. That result is
 the recorded outcome of the confirming turn.
 
-Inspect `whatsapp_channel_suspensions` for the affected phone-number ID, error
-code, and triggering delivery ID. Correlated Meta errors `190`, `131031`, and
-`133010` suspend work for the corresponding phone number. Repair and verify the
-provider credentials, account, or phone-number configuration before resuming.
+For pending work, verify the `whatsapp-delivery` worker and the 30-second
+schedule. For a failed inbound forwarding execution, use the [n8n replay
+procedure](../integrations/n8n/README.md#replay-a-failed-inbound-execution).
+Outage recovery for outbound sends uses the PostgreSQL state and scheduled
+reconciliation; never replay an outbound execution from n8n.
+
+Correlated Meta errors `190`, `131031`, and `133010` suspend work for the
+corresponding phone-number ID. Inspect the active suspensions and their
+triggering deliveries:
+
+```sql
+SELECT phone_number_id, delivery_id, provider_error_code, suspended_at
+FROM whatsapp_channel_suspensions
+ORDER BY suspended_at DESC;
+```
+
+Repair and verify the provider credentials, account, or phone-number
+configuration before resuming.
 See the [Meta credential diagnosis and replacement procedure](../integrations/n8n/README.md#meta-system-user-access-token).
 **[Developer]** From `backend/`, using the affected environment, run:
 
@@ -247,6 +295,9 @@ Run the backend test suite:
 composer test
 ```
 
+If Composer stops the suite at its process timeout, run
+`COMPOSER_PROCESS_TIMEOUT=0 composer test`.
+
 Tests must use a dedicated testing database rather than the development database.
 Concurrent test runs need separate databases because the tests rebuild the schema.
 
@@ -258,6 +309,12 @@ vendor/bin/phpunit --filter='test_scheduler_(recovers_|exhausts_failed_generatio
 
 The crash tests start and terminate actual Redis workers on isolated test queues
 and advance the test clock to lease expiry without waiting in real time.
+
+Run the S13 runtime test on its own with
+`vendor/bin/phpunit tests/Feature/WhatsAppRuntimeTest.php`. It exercises both
+Redis queues and the sub-minute scheduler against PostgreSQL with faked AI
+and n8n responses, including an ambiguous send and duplicate replay after a
+committed Appointment cancellation.
 
 ### Conversation retry lifecycle
 
