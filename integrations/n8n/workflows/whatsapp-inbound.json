@@ -1,0 +1,179 @@
+{
+  "name": "Appointment Assistant - WhatsApp inbound",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": true
+  },
+  "nodes": [
+    {
+      "id": "6751c32b-1625-46c8-ae68-c9d0ef9fa526",
+      "name": "WhatsApp Trigger",
+      "type": "n8n-nodes-base.whatsAppTrigger",
+      "typeVersion": 1,
+      "position": [0, 0],
+      "webhookId": "14b6edda-5cb1-49f9-ae7e-2aed38e91f82",
+      "parameters": {
+        "updates": ["messages"],
+        "options": {
+          "messageStatusUpdates": ["all"]
+        }
+      }
+    },
+    {
+      "id": "29a0db74-dccb-4352-b255-31e95cf9feff",
+      "name": "Normalize provider events",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0],
+      "parameters": {
+        "jsCode": "const knownTypes = new Set([\n  'text', 'audio', 'image', 'video', 'document', 'location', 'sticker',\n  'contacts', 'button', 'interactive', 'order', 'unsupported', 'unknown',\n]);\nconst ignoredTypes = new Set(['reaction', 'system', 'irrelevant']);\nconst statusTypes = new Set(['sent', 'delivered', 'read', 'failed']);\nconst events = [];\n\nfunction messageType(type) {\n  if (typeof type !== 'string' || type.trim() === '') return null;\n  return knownTypes.has(type) ? type : 'unknown';\n}\n\nfunction providerErrorCode(errors) {\n  for (const error of Array.isArray(errors) ? errors : []) {\n    const code = error?.code;\n    if (Number.isSafeInteger(code) && code >= 0) return String(code);\n    if (typeof code === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(code)) return code;\n  }\n}\n\nfor (const [index, item] of $input.all().entries()) {\n  const notification = item.json;\n  if (notification.field !== 'messages') continue;\n\n  const phone_number_id = notification.metadata?.phone_number_id ?? null;\n  for (const message of Array.isArray(notification.messages) ? notification.messages : []) {\n    if (ignoredTypes.has(message?.type)) continue;\n\n    const message_type = messageType(message?.type);\n    const payload = {\n      phone_number_id,\n      sender_id: message?.from_user_id ?? null,\n      message_id: message?.id ?? null,\n      message_type,\n    };\n    if (message?.from != null) payload.sender_phone = message.from;\n    if (message_type === 'text') payload.content = message.text?.body ?? null;\n    events.push({ json: { route: 'inbound', payload, attempt: 1 }, pairedItem: { item: index } });\n  }\n\n  for (const update of Array.isArray(notification.statuses) ? notification.statuses : []) {\n    if (!statusTypes.has(update?.status)) continue;\n\n    const payload = { phone_number_id, provider_message_id: update.id ?? null, status: update.status };\n    if (update.biz_opaque_callback_data != null) payload.attempt_id = update.biz_opaque_callback_data;\n    if (update.status === 'failed') {\n      const code = providerErrorCode(update.errors);\n      if (code !== undefined) payload.provider_error_code = code;\n    }\n    events.push({ json: { route: 'status', payload, attempt: 1 }, pairedItem: { item: index } });\n  }\n}\n\nreturn events;"
+      }
+    },
+    {
+      "id": "6f3a29d8-9295-4c0a-a977-41e34f4d0f0b",
+      "name": "Loop over events",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [440, 0],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "48627ae7-0888-4fb7-ade6-3e59ef799675",
+      "name": "Forwarding input",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [660, 180],
+      "parameters": {}
+    },
+    {
+      "id": "fbf615a7-bcc7-46b4-a7f5-f856a1148977",
+      "name": "Forward to Laravel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [880, 180],
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://laravel.example.invalid/api/integrations/whatsapp/' + ($json.route === 'status' ? 'status' : 'inbound') }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Accept", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {
+          "redirect": { "redirect": { "followRedirects": false } },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text",
+              "outputPropertyName": "body"
+            }
+          },
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "41fc28e0-1c35-4d61-94df-1ef3feb82a37",
+      "name": "Check Laravel response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 180],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const event = $('Forwarding input').item.json;\nconst statusCode = Number.isInteger($json.statusCode) ? $json.statusCode : null;\nlet responseStatus;\nif (event.route === 'inbound' && (statusCode === 200 || statusCode === 202)) {\n  try {\n    responseStatus = JSON.parse($json.body)?.status;\n  } catch {\n    // An unexpected response does not prove Laravel durably accepted the event.\n  }\n}\nconst accepted = event.route === 'status'\n  ? statusCode === 204\n  : (statusCode === 202 && responseStatus === 'accepted') || (statusCode === 200 && responseStatus === 'duplicate');\n\nconst transient = statusCode === null || [408, 429, 500, 502, 503, 504].includes(statusCode);\nif (!accepted && transient && event.attempt < 3) {\n  return { json: { ...event, attempt: event.attempt + 1, retry: true } };\n}\n\nreturn { json: { route: event.route, statusCode, accepted, attempts: event.attempt, retry: false } };"
+      }
+    },
+    {
+      "id": "1020e2d4-6707-45ea-9bb4-994014682969",
+      "name": "Retry forwarding?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [1320, 180],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 4 },
+          "conditions": [
+            {
+              "id": "57da59bd-bccb-45b4-9f4f-cc797a981511",
+              "leftValue": "={{ $json.retry }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "8b4ef422-b186-4928-870a-2d53c549d40d",
+      "name": "Wait before retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1540, 80],
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": 2,
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "ae5bea1b-2b36-4838-8872-90fea489316c",
+      "name": "Report forwarding failures",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, -100],
+      "parameters": {
+        "jsCode": "const results = $input.all();\nconst failures = results.filter(({ json }) => !json.accepted);\nif (failures.length > 0) {\n  const counts = {};\n  for (const { json } of failures) {\n    const reason = `${json.route}:${json.statusCode ?? 'transport'}`;\n    counts[reason] = (counts[reason] ?? 0) + 1;\n  }\n  throw new Error(`Laravel forwarding failed for ${failures.length}/${results.length} events: ${JSON.stringify(counts)}. Replay from the saved trigger output after diagnosis.`);\n}\nreturn [{ json: { forwarded: results.length } }];"
+      }
+    }
+  ],
+  "connections": {
+    "WhatsApp Trigger": {
+      "main": [[{ "node": "Normalize provider events", "type": "main", "index": 0 }]]
+    },
+    "Normalize provider events": {
+      "main": [[{ "node": "Loop over events", "type": "main", "index": 0 }]]
+    },
+    "Loop over events": {
+      "main": [
+        [{ "node": "Report forwarding failures", "type": "main", "index": 0 }],
+        [{ "node": "Forwarding input", "type": "main", "index": 0 }]
+      ]
+    },
+    "Forwarding input": {
+      "main": [[{ "node": "Forward to Laravel", "type": "main", "index": 0 }]]
+    },
+    "Forward to Laravel": {
+      "main": [[{ "node": "Check Laravel response", "type": "main", "index": 0 }]]
+    },
+    "Check Laravel response": {
+      "main": [[{ "node": "Retry forwarding?", "type": "main", "index": 0 }]]
+    },
+    "Retry forwarding?": {
+      "main": [
+        [{ "node": "Wait before retry", "type": "main", "index": 0 }],
+        [{ "node": "Loop over events", "type": "main", "index": 0 }]
+      ]
+    },
+    "Wait before retry": {
+      "main": [[{ "node": "Forwarding input", "type": "main", "index": 0 }]]
+    }
+  }
+}

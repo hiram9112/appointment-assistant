@@ -14,7 +14,7 @@ class WhatsAppInboundEvent extends Model
 
     protected $fillable = [
         'id', 'business_id', 'inbound_message_id', 'conversation_id', 'idempotency_key',
-        'phone_number_id', 'sender_id', 'message_id', 'message_type',
+        'phone_number_id', 'sender_id', 'sender_phone', 'message_id', 'message_type',
     ];
 
     /** Inbound events and first delivery evidence share the Conversation message sequence. */

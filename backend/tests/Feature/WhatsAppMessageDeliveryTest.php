@@ -235,7 +235,7 @@ class WhatsAppMessageDeliveryTest extends TestCase
         [$proposalClaim, $proposal, $appointment] = $this->prepareCancellation($business);
         $turns = app(AiTurnCoordinator::class);
         WhatsAppText::deliverReply($turns->complete($business, $proposalClaim, '¿Confirmas la cancelación?'));
-        $this->acceptText($business, 'wamid.confirm', 'Sí');
+        $this->acceptText($business, 'wamid.confirm', 'Sí', senderPhone: '12025550103');
         config(['conversation.processing.max_attempts' => 1]);
         $confirmations = app(ConfirmAppointmentProposal::class);
 
@@ -263,6 +263,8 @@ class WhatsAppMessageDeliveryTest extends TestCase
         $this->assertStringStartsWith('Tu cita ha sido cancelada.', $response->content);
         $this->assertSame($response->content, $delivery->content);
         $this->assertSame($response->id, $delivery->assistant_message_id);
+        $this->assertSame('wamid.confirm', $delivery->inboundEvent->message_id);
+        $this->assertSame('12025550103', $delivery->inboundEvent->sender_phone);
         $this->assertSame(AiTurnState::Completed, $confirming->refresh()->state);
         $this->assertTrue($confirming->fallback_used);
         $this->assertSame($committedResult, $proposal->refresh()->result);
@@ -312,8 +314,34 @@ class WhatsAppMessageDeliveryTest extends TestCase
         Event::assertNotDispatched(WhatsAppDeliveryReady::class);
     }
 
+    public function test_phone_migration_preserves_existing_event_and_pending_delivery(): void
+    {
+        $business = Business::factory()->create();
+        $this->acceptText($business, 'wamid.before-phone');
+        $turns = app(AiTurnCoordinator::class);
+        $turns->complete($business, $turns->claimNext($business, 'whatsapp', self::SenderId), 'Reply');
+        $delivery = WhatsAppMessageDelivery::sole();
+
+        $migration = require database_path('migrations/2026_12_04_074447_add_sender_phone_to_whatsapp_inbound_events.php');
+        DB::transaction(function () use ($migration): void {
+            $migration->down();
+            $migration->up();
+        });
+
+        $this->assertDatabaseHas('whatsapp_message_deliveries', [
+            'id' => $delivery->id, 'inbound_event_id' => $delivery->inbound_event_id, 'state' => 'pending',
+        ]);
+        $this->assertDatabaseHas('whatsapp_inbound_events', [
+            'id' => $delivery->inbound_event_id, 'sender_id' => self::SenderId, 'sender_phone' => null,
+        ]);
+    }
+
     private function acceptText(
-        Business $business, string $messageId, string $content = 'Hola', WhatsAppInboundOutcome $expected = WhatsAppInboundOutcome::Accepted,
+        Business $business,
+        string $messageId,
+        string $content = 'Hola',
+        WhatsAppInboundOutcome $expected = WhatsAppInboundOutcome::Accepted,
+        ?string $senderPhone = null,
     ): void {
         $outcome = app(AcceptWhatsAppInboundMessage::class)->handle($business, [
             'phone_number_id' => self::PhoneNumberId,
@@ -321,6 +349,7 @@ class WhatsAppMessageDeliveryTest extends TestCase
             'message_id' => $messageId,
             'message_type' => 'text',
             'content' => $content,
+            ...($senderPhone === null ? [] : ['sender_phone' => $senderPhone]),
         ]);
         $this->assertSame($expected, $outcome);
     }

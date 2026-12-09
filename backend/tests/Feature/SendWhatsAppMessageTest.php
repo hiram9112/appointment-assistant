@@ -32,6 +32,8 @@ class SendWhatsAppMessageTest extends TestCase
 
     private const SenderId = 'US.TEST-SENDER';
 
+    private const SenderPhone = '0012025550100';
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -46,7 +48,7 @@ class SendWhatsAppMessageTest extends TestCase
         $appointment = Appointment::factory()->for(Service::factory()->for($business))->create()->refresh();
         $appointmentBeforeSend = $appointment->getRawOriginal();
         $content = "  Sí, hay horarios disponibles.\r\n ";
-        $this->acceptInbound($business, 'text');
+        $this->acceptInbound($business, 'text', senderPhone: self::SenderPhone);
         $turns = app(AiTurnCoordinator::class);
         $turns->complete($business, $turns->claimNext($business, 'whatsapp', self::SenderId), $content);
         $delivery = WhatsAppMessageDelivery::sole();
@@ -68,6 +70,7 @@ class SendWhatsAppMessageTest extends TestCase
                 'recipient_id' => self::SenderId,
                 'message_type' => 'text',
                 'content' => $content,
+                'recipient_phone' => self::SenderPhone,
             ], $request->data());
 
             return Http::response(['status' => 'accepted', 'provider_message_id' => 'wamid.ACCEPTED']);
@@ -86,6 +89,30 @@ class SendWhatsAppMessageTest extends TestCase
         $this->assertSame($appointmentBeforeSend, $appointment->refresh()->getRawOriginal());
         $this->assertDatabaseCount('appointments', 1);
         $this->assertDatabaseCount('appointment_audits', 0);
+    }
+
+    public function test_unsupported_replies_use_only_the_phone_on_their_own_event(): void
+    {
+        $business = Business::factory()->create();
+        $this->acceptInbound($business, 'image', senderPhone: self::SenderPhone);
+        $this->acceptInbound($business, 'image', messageId: 'wamid.without-phone');
+        $deliveries = WhatsAppMessageDelivery::query()->orderBy('id')->get();
+        Http::fake([self::Webhook => Http::sequence()
+            ->push(['status' => 'accepted', 'provider_message_id' => 'wamid.first-reply'])
+            ->push(['status' => 'accepted', 'provider_message_id' => 'wamid.second-reply'])]);
+
+        foreach ($deliveries as $delivery) {
+            $this->runJob($delivery->id);
+        }
+
+        Http::assertSentCount(2);
+        [$first, $second] = Http::recorded()->map(fn (array $exchange): array => $exchange[0]->data())->all();
+        $this->assertSame((string) $deliveries[0]->id, $first['delivery_id']);
+        $this->assertSame(self::SenderId, $first['recipient_id']);
+        $this->assertSame(self::SenderPhone, $first['recipient_phone']);
+        $this->assertSame((string) $deliveries[1]->id, $second['delivery_id']);
+        $this->assertSame(self::SenderId, $second['recipient_id']);
+        $this->assertArrayNotHasKey('recipient_phone', $second);
     }
 
     #[TestWith([['status' => 'rejected', 'provider_error_code' => '131031'], 200, WhatsAppDeliveryState::Failed, '131031'])]
@@ -273,14 +300,15 @@ class SendWhatsAppMessageTest extends TestCase
         return WhatsAppMessageDelivery::sole();
     }
 
-    private function acceptInbound(Business $business, string $messageType): void
+    private function acceptInbound(Business $business, string $messageType, string $messageId = 'wamid.inbound', ?string $senderPhone = null): void
     {
         app(AcceptWhatsAppInboundMessage::class)->handle($business, [
             'phone_number_id' => self::PhoneNumberId,
             'sender_id' => self::SenderId,
-            'message_id' => 'wamid.inbound',
+            'message_id' => $messageId,
             'message_type' => $messageType,
             'content' => 'Hola',
+            ...($senderPhone === null ? [] : ['sender_phone' => $senderPhone]),
         ]);
     }
 

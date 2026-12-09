@@ -15,6 +15,7 @@ use App\Models\AiTurn;
 use App\Models\Business;
 use App\Models\ChannelIdentity;
 use App\Models\Conversation;
+use App\Models\Customer;
 use App\Models\WhatsAppInboundEvent;
 use App\Models\WhatsAppMessageDelivery;
 use Illuminate\Contracts\Queue\Queue as QueueContract;
@@ -41,6 +42,8 @@ class WhatsAppInboundControllerTest extends TestCase
     private const PhoneNumberId = '00123456789012345';
 
     private const SenderId = 'US.13491208655302741918';
+
+    private const SenderPhone = '0012025550100';
 
     protected function setUp(): void
     {
@@ -90,8 +93,13 @@ class WhatsAppInboundControllerTest extends TestCase
         return [
             'phone number ID required' => [['phone_number_id' => ''], 'phone_number_id'],
             'phone number ID string' => [['phone_number_id' => 12345], 'phone_number_id'],
-            'sender ID required' => [['sender_id' => null], 'sender_id'],
+            'sender ID required even with phone' => [['sender_id' => null, 'sender_phone' => self::SenderPhone], 'sender_id'],
             'sender ID length' => [['sender_id' => str_repeat('x', 256)], 'sender_id'],
+            'sender phone null' => [['sender_phone' => null], 'sender_phone'],
+            'sender phone string' => [['sender_phone' => 12025550100], 'sender_phone'],
+            'sender phone blank' => [['sender_phone' => ''], 'sender_phone'],
+            'sender phone digits only' => [['sender_phone' => self::SenderPhone."\n"], 'sender_phone'],
+            'sender phone length' => [['sender_phone' => str_repeat('1', 16)], 'sender_phone'],
             'message ID required' => [['message_id' => null], 'message_id'],
             'message ID string' => [['message_id' => 123], 'message_id'],
             'type required' => [['message_type' => null], 'message_type'],
@@ -147,7 +155,7 @@ class WhatsAppInboundControllerTest extends TestCase
         Queue::fake();
         Event::fake([WhatsAppDeliveryReady::class]);
         ConversationAgent::fake()->preventStrayPrompts();
-        $message = ['message_type' => 'image', 'content' => null];
+        $message = ['message_type' => 'image', 'content' => null, 'sender_phone' => self::SenderPhone];
 
         $this->send($message)->assertAccepted()->assertExactJson(['status' => 'accepted']);
         $this->travel(12)->hours();
@@ -161,7 +169,7 @@ class WhatsAppInboundControllerTest extends TestCase
         $this->assertDatabaseHas('whatsapp_inbound_events', [
             'id' => $delivery->inbound_event_id, 'business_id' => $business->id, 'inbound_message_id' => null,
             'phone_number_id' => self::PhoneNumberId, 'sender_id' => self::SenderId,
-            'message_id' => 'wamid.test', 'message_type' => 'image',
+            'sender_phone' => self::SenderPhone, 'message_id' => 'wamid.test', 'message_type' => 'image',
         ]);
         $this->assertDatabaseCount('whatsapp_inbound_events', 1);
         $this->assertDatabaseCount('conversations', 0);
@@ -339,37 +347,45 @@ class WhatsAppInboundControllerTest extends TestCase
         ConversationAgent::assertNeverPrompted();
     }
 
-    public function test_duplicates_across_expiration_do_not_renew_activity_or_create_new_work(): void
+    #[TestWith([null])]
+    #[TestWith([self::SenderPhone])]
+    public function test_duplicates_across_expiration_do_not_change_routing_or_create_new_work(?string $senderPhone): void
     {
         $this->travelTo('2030-01-01 12:00:00 UTC');
         config(['conversation.inactivity_seconds' => 60]);
         $this->associateBusiness();
         Queue::fake([ProcessConversationTurn::class]);
-        $this->send()->assertAccepted();
+        $this->send($senderPhone === null ? [] : ['sender_phone' => $senderPhone])->assertAccepted();
         $original = Conversation::sole();
 
         $this->travel(60)->seconds();
         $this->send()->assertOk()->assertExactJson(['status' => 'duplicate']);
+        $this->send(['sender_phone' => '12025550101'])->assertOk()->assertExactJson(['status' => 'duplicate']);
         $this->send(['content' => $this->payload()['content'].' '])->assertConflict();
 
         $this->assertDatabaseCount('conversations', 1);
         $this->assertDatabaseCount('conversation_messages', 1);
         $this->assertDatabaseCount('ai_turns', 1);
+        $this->assertSame($senderPhone, WhatsAppInboundEvent::sole()->sender_phone);
         $this->assertTrue($original->last_activity_at->equalTo($original->fresh()->last_activity_at));
         Queue::assertPushedOnce(ProcessConversationTurn::class);
     }
 
-    public function test_queued_processing_uses_only_the_trusted_sender_to_resolve_customers(): void
+    #[TestWith([self::SenderPhone])]
+    #[TestWith(['12025550102'])]
+    public function test_queued_processing_uses_only_the_trusted_sender_to_resolve_customers(string $returningPhone): void
     {
         $this->associateBusiness();
-        $identity = ChannelIdentity::factory()->create(['external_id' => self::SenderId]);
+        $identity = ChannelIdentity::factory()->for(Customer::factory()->state(['phone' => self::SenderPhone]))
+            ->create(['external_id' => self::SenderId]);
         Queue::fake([ProcessConversationTurn::class]);
         ConversationAgent::fake(['Reply to a returning Customer', 'Reply to a new Contact'])->preventStrayPrompts();
         $unregistered = 'US.20000000000000000000';
 
-        $this->send()->assertAccepted();
+        $this->send(['sender_phone' => $returningPhone])->assertAccepted();
         $this->send([
             'sender_id' => $unregistered,
+            'sender_phone' => self::SenderPhone,
             'message_id' => 'wamid.contact',
             'customer_id' => $identity->customer_id,
             'phone' => $identity->customer->phone,
@@ -385,6 +401,7 @@ class WhatsAppInboundControllerTest extends TestCase
         $this->assertDatabaseHas('conversations', ['sender_identity' => self::SenderId, 'customer_id' => $identity->customer_id]);
         $this->assertDatabaseHas('conversations', ['sender_identity' => $unregistered, 'customer_id' => null]);
         $this->assertDatabaseCount('customers', 1);
+        $this->assertSame(self::SenderPhone, $identity->customer->fresh()->phone);
         $this->assertDatabaseCount('channel_identities', 1);
         $this->assertDatabaseCount('whatsapp_message_deliveries', 2);
         ConversationAgent::assertPromptedTimes(2);

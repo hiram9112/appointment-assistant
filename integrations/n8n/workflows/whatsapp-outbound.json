@@ -1,0 +1,142 @@
+{
+  "name": "Appointment Assistant - WhatsApp outbound",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "nodes": [
+    {
+      "id": "06662b5b-1e18-485a-a1fc-ac2c4dd9d7ec",
+      "name": "Receive Laravel send",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [0, 0],
+      "webhookId": "d535ec43-f28d-41bb-92eb-1b24048a7b8b",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "appointment-assistant/whatsapp/send",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "81280b91-0ee7-4a05-81b7-1aefd3568517",
+      "name": "Validate send request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "function nonBlankString(value, maxLength) {\n  return typeof value === 'string' && value.trim() !== '' && !value.includes('\\0') && [...value].length <= maxLength;\n}\n\nconst contentType = $json.headers?.['content-type'];\nconst request = $json.body;\nconst recipientPhone = request?.recipient_phone;\nconst uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;\nif (typeof contentType !== 'string' || !/^application\\/json(?:\\s*;|$)/i.test(contentType)\n    || !request || typeof request !== 'object' || Array.isArray(request)\n    || !nonBlankString(request.delivery_id, 255)\n    || typeof request.attempt_id !== 'string' || request.attempt_id.length !== 36 || !uuidV4.test(request.attempt_id)\n    || typeof request.phone_number_id !== 'string' || !/^[0-9]{1,255}$/.test(request.phone_number_id)\n    || !nonBlankString(request.recipient_id, 255)\n    || (recipientPhone !== undefined && (typeof recipientPhone !== 'string' || !/^[0-9]{1,15}$/.test(recipientPhone)))\n    || request.message_type !== 'text' || !nonBlankString(request.content, 4096)) {\n  return { json: { valid: false, httpStatus: 400, response: { status: 'invalid_request' } } };\n}\n\nconst address = recipientPhone === undefined ? { recipient: request.recipient_id } : { to: recipientPhone };\nreturn { json: {\n  valid: true,\n  phoneNumberId: request.phone_number_id,\n  graphBody: {\n    messaging_product: 'whatsapp',\n    recipient_type: 'individual',\n    ...address,\n    type: 'text',\n    text: { body: request.content, preview_url: false },\n    biz_opaque_callback_data: request.attempt_id,\n  },\n} };"
+      }
+    },
+    {
+      "id": "e54a72e5-feb6-404c-978e-8772e64cfd2f",
+      "name": "Valid send request?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [440, 0],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 4 },
+          "conditions": [
+            {
+              "id": "305731fa-e266-4f05-a72d-f1ce46362c32",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "5a57a77a-4623-4f3d-bbb0-d2d8fa1aefd5",
+      "name": "Send once to Meta",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [660, -100],
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/v27.0/' + $json.phoneNumberId + '/messages' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Accept", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.graphBody) }}",
+        "options": {
+          "redirect": { "redirect": { "followRedirects": false } },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text",
+              "outputPropertyName": "body"
+            }
+          },
+          "timeout": 20000
+        }
+      }
+    },
+    {
+      "id": "d276a0c9-268a-4840-853d-e146640c15c7",
+      "name": "Normalize provider outcome",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, -100],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const statusCode = $json.statusCode;\nlet response = { status: 'uncertain' };\nlet body;\ntry {\n  body = JSON.parse($json.body);\n} catch {\n  // Transport errors and responses without parseable evidence remain uncertain.\n}\n\nif (Number.isInteger(statusCode) && body && typeof body === 'object' && !Array.isArray(body)) {\n  const providerId = Array.isArray(body.messages) && body.messages.length === 1 ? body.messages[0]?.id : null;\n  const error = body.error;\n  if (statusCode >= 200 && statusCode < 300 && error == null\n      && typeof providerId === 'string' && providerId.trim() !== ''\n      && [...providerId].length <= 255 && !providerId.includes('\\0')) {\n    response = { status: 'accepted', provider_message_id: providerId };\n  } else if (statusCode >= 400 && statusCode < 500 && statusCode !== 408 && body.messages == null\n      && typeof error?.type === 'string' && error.type.trim() !== ''\n      && Number.isSafeInteger(error.code) && error.code >= 0) {\n    response = { status: 'rejected', provider_error_code: String(error.code) };\n  }\n}\n\nreturn { json: { httpStatus: 200, response } };"
+      }
+    },
+    {
+      "id": "736fe459-5b58-4f01-8b5a-e81da66ecad2",
+      "name": "Respond to Laravel",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [1100, 0],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.response) }}",
+        "options": {
+          "responseCode": "={{ $json.httpStatus }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Receive Laravel send": {
+      "main": [[{ "node": "Validate send request", "type": "main", "index": 0 }]]
+    },
+    "Validate send request": {
+      "main": [[{ "node": "Valid send request?", "type": "main", "index": 0 }]]
+    },
+    "Valid send request?": {
+      "main": [
+        [{ "node": "Send once to Meta", "type": "main", "index": 0 }],
+        [{ "node": "Respond to Laravel", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send once to Meta": {
+      "main": [[{ "node": "Normalize provider outcome", "type": "main", "index": 0 }]]
+    },
+    "Normalize provider outcome": {
+      "main": [[{ "node": "Respond to Laravel", "type": "main", "index": 0 }]]
+    }
+  }
+}

@@ -24,7 +24,7 @@ final class AcceptWhatsAppInboundMessage
         private RecordWhatsAppDelivery $deliveries,
     ) {}
 
-    /** @param array{phone_number_id: string, sender_id: string, message_id: string, message_type: string, content?: string} $message */
+    /** @param array{phone_number_id: string, sender_id: string, sender_phone?: string, message_id: string, message_type: string, content?: string} $message */
     public function handle(Business $business, array $message): WhatsAppInboundOutcome
     {
         return DB::transaction(function () use ($business, $message): WhatsAppInboundOutcome {
@@ -84,6 +84,7 @@ final class AcceptWhatsAppInboundMessage
                 'idempotency_key' => $key,
                 'phone_number_id' => $message['phone_number_id'],
                 'sender_id' => $message['sender_id'],
+                'sender_phone' => $message['sender_phone'] ?? null,
                 'message_id' => $message['message_id'],
                 'message_type' => $message['message_type'],
             ]);

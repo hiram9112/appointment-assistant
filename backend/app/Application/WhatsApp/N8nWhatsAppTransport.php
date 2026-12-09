@@ -33,18 +33,23 @@ final class N8nWhatsAppTransport
     public function send(WhatsAppMessageDelivery $delivery): array
     {
         $uncertain = ['state' => WhatsAppDeliveryState::Uncertain];
+        $inbound = $delivery->inboundEvent;
+        $payload = [
+            'delivery_id' => (string) $delivery->id,
+            'attempt_id' => $delivery->attempt_id,
+            'phone_number_id' => $inbound->phone_number_id,
+            'recipient_id' => $inbound->sender_id,
+            'message_type' => 'text',
+            'content' => $delivery->content,
+        ];
+        if ($inbound->sender_phone !== null) {
+            $payload['recipient_phone'] = $inbound->sender_phone;
+        }
 
         try {
             $response = Http::acceptJson()->withToken($this->token)
                 ->connectTimeout(10)->timeout(30)->withoutRedirecting()
-                ->post($this->url, [
-                    'delivery_id' => (string) $delivery->id,
-                    'attempt_id' => $delivery->attempt_id,
-                    'phone_number_id' => $delivery->inboundEvent->phone_number_id,
-                    'recipient_id' => $delivery->inboundEvent->sender_id,
-                    'message_type' => 'text',
-                    'content' => $delivery->content,
-                ]);
+                ->post($this->url, $payload);
         } catch (ConnectionException) {
             return $uncertain;
         }

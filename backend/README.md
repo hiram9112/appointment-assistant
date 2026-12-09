@@ -110,6 +110,11 @@ composer dev:worker     # php artisan queue:work redis --timeout=240 --tries=1
 composer dev:scheduler  # php artisan schedule:work
 ```
 
+For WhatsApp development, follow the [WhatsApp local runtime instructions](../integrations/n8n/README.md#local-development-runtime).
+The integration requires both the `default` Conversation worker and a
+dedicated `whatsapp-delivery` worker, plus the scheduler and development HTTPS
+tunnel.
+
 The CLI PHP runtime needs `pdo_pgsql`, `redis`, and `pcntl`. Use the same `.env`
 for inbound processing, the worker, and the scheduler. Keep
 `QUEUE_CONNECTION=redis` and `CACHE_STORE=redis`, and point `DB_*`, `REDIS_HOST`
@@ -223,6 +228,7 @@ Inspect `whatsapp_channel_suspensions` for the affected phone-number ID, error
 code, and triggering delivery ID. Correlated Meta errors `190`, `131031`, and
 `133010` suspend work for the corresponding phone number. Repair and verify the
 provider credentials, account, or phone-number configuration before resuming.
+See the [Meta credential diagnosis and replacement procedure](../integrations/n8n/README.md#meta-system-user-access-token).
 **[Developer]** From `backend/`, using the affected environment, run:
 
 ```bash

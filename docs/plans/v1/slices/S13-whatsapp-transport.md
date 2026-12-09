@@ -105,13 +105,11 @@ Configure an explicit association between Meta's Business `phone_number_id` and 
 
 Reject unknown Business phone-number identifiers and invalid Business configuration. Do not select the first Business or hardcode Lúmina-specific behavior.
 
-Use the Business-Scoped User ID (BSUID) as the canonical WhatsApp participant identity, subject to verification during Task 1.
+Use the Business-Scoped User ID (BSUID) from `messages[].from_user_id` as the canonical WhatsApp participant identity.
 
-Verify stable inbound availability, identity scope and outbound addressability before adopting the identifier.
+Keep participant identity separate from outbound addressing. Use the phone number exposed by Meta on the originating message when available, and otherwise address the reply by BSUID as described in section 2.7.
 
-If BSUID cannot satisfy these requirements, report the verified limitation and obtain Developer approval for a single alternative identity scheme.
-
-Do not silently alternate between BSUID and traditional telephone-based identifiers or automatically merge identities.
+Verify stable inbound availability and identity scope in the controlled environment. Report any remaining limitations. A telephone number cannot substitute for a missing BSUID or merge participant identities.
 
 Treat external identifiers as opaque strings.
 
@@ -124,7 +122,7 @@ Preserve existing registration behavior:
 - First name and surname remain required registration data.
 - Contact phone remains optional.
 - Returning Customers resolve through their persistent channel identity.
-- WhatsApp profile names, message content and user-provided telephone numbers are not identity evidence.
+- WhatsApp profile names, message content and telephone numbers are not identity evidence. The phone supplied by Meta is transport metadata and does not populate the optional Customer contact phone.
 
 Do not introduce new Customer identity infrastructure or multi-Business channel configuration tables.
 
@@ -134,12 +132,13 @@ Introduce an authenticated endpoint conceptually named:
 
 `POST /api/integrations/whatsapp/inbound`
 
-Accept a normalized payload equivalent to:
+Accept a normalized payload equivalent to this synthetic example:
 
 ```json
 {
   "phone_number_id": "123456789012345",
-  "sender_id": "US.13491208655302741918",
+  "sender_id": "US.example-sender",
+  "sender_phone": "12025550100",
   "message_id": "wamid.example123",
   "message_type": "text",
   "content": "Quiero reservar una limpieza facial mañana"
@@ -148,11 +147,15 @@ Accept a normalized payload equivalent to:
 
 The WhatsApp channel is implicit. Laravel resolves internal Business, Customer and Conversation identifiers.
 
+`phone_number_id` identifies the Business sender; `sender_id` is the required participant BSUID. Include `sender_phone` only when Meta supplies `messages[].from` on that message. When present it must be a JSON string of 1–15 ASCII digits without normalization. Do not derive it from a contact record, a status event, or message content.
+
 Validate inputs using existing Laravel validation conventions, including required identifiers, field lengths, recognized message types and non-empty text.
 
 Preserve opaque identifiers and message content without silently truncating or transforming them.
 
 Reuse the existing inbound acceptance and idempotency mechanisms. Use the original Meta message identifier.
+
+Store the optional phone on the inbound event at first durable acceptance. A matching replay does not add, replace or remove the stored phone; existing conflict checks continue to apply.
 
 The endpoint must not invoke OpenAI synchronously or return an assistant response.
 
@@ -239,6 +242,8 @@ Conceptual delivery data:
 
 Use the minimum fields, constraints and indexes necessary to enforce the approved behavior.
 
+Read the transport address from the related inbound event for normal, emergency and unsupported-message replies. Existing events without a stored phone continue to use BSUID; do not backfill them or use a phone from another event.
+
 Each accepted assistant message produces at most one logical outbound delivery. Unsupported events similarly produce at most one deterministic delivery.
 
 Do not duplicate Customer or Appointment data unnecessarily.
@@ -270,20 +275,21 @@ Pass only the stable delivery identifier. Retrieve current authoritative state f
 
 Use a separate logical delivery queue, conceptually `whatsapp-delivery`, backed by the existing Redis infrastructure.
 
-Initially reuse the existing worker, configured to consume both Conversation and delivery work without starving either queue.
+Use separate workers for the `default` Conversation queue and the `whatsapp-delivery` queue in local development. See the [local runtime instructions](../../../../integrations/n8n/README.md#local-development-runtime).
 
 Conceptual n8n endpoint:
 
 `POST /webhook/appointment-assistant/whatsapp/send`
 
-Normalized request:
+Normalized request (synthetic example):
 
 ```json
 {
   "delivery_id": "delivery-reference",
   "attempt_id": "attempt-reference",
   "phone_number_id": "123456789012345",
-  "recipient_id": "US.13491208655302741918",
+  "recipient_id": "US.example-sender",
+  "recipient_phone": "12025550100",
   "message_type": "text",
   "content": "Tu cita ha quedado confirmada."
 }
@@ -291,7 +297,7 @@ Normalized request:
 
 The delivery identifier remains stable across attempts. The attempt identifier uniquely identifies an authorized send.
 
-n8n validates the request, executes one provider call and returns a normalized result after receiving the provider outcome.
+`recipient_id` remains the required BSUID. Laravel includes `recipient_phone` only when the related inbound event has a stored phone. Before calling Meta, n8n validates the request and sets only `to` when `recipient_phone` is present, or only `recipient` when absent. n8n executes one provider call and returns a normalized result. Reject an invalid supplied phone before a provider call; never switch address or make another call in response to rejection. Laravel-authorized retries of the same delivery use the same address.
 
 Conceptual responses:
 
@@ -657,7 +663,7 @@ The Developer approved retaining BSUID provisionally as the canonical participan
 
 Preserve the opaque identifier contracts and existing identity design. Do not introduce automatic fallback, identity merging or additional identity infrastructure.
 
-Resolve the outstanding addressing and identity limitations before final S13 acceptance, following section 2.3 if an alternative identity scheme becomes necessary.
+See Task 7 for the subsequent addressing decision and Task 8 for the outstanding live checks.
 
 ### Provider failure evidence
 
@@ -956,6 +962,8 @@ Do not introduce a new conversational coordinator or administrator notification 
 
 # Task 7 — n8n workflows and integration documentation
 
+**Status:** Complete — the Developer completed controlled integration verification and confirmed that the full backend test suite passed.
+
 ## Goal
 
 Provide reproducible, version-controlled n8n integration workflows.
@@ -976,25 +984,21 @@ Document application and WABA subscriptions, credential validity and renewal, an
 
 Complete the outstanding native-trigger signature verification before enabling the definitive live integration. Use HTTP Request for outbound provider calls if native nodes cannot expose the required addressing and correlation fields.
 
-Retain the provisional BSUID design without introducing an unapproved fallback.
+### Task 7 addressing decision
 
-Configure bounded inbound retries for appropriate transient failures, saved failed production executions and the demonstrated manual recovery procedure. Document a suitable execution-retention window and restrict access to retained credentials and personal payloads.
+The Developer confirmed BSUID as the canonical participant identity. The optional telephone number supplied by Meta is transport metadata stored on the originating inbound event. Before making one provider call, n8n selects `to` when that event has a phone or `recipient` with the BSUID otherwise. Rejection never triggers an automatic send to an alternative address.
 
-Complete authenticated HTTPS connectivity to the actual Laravel integration endpoints using the identified development connectivity mechanism or an approved equivalent.
+The Developer observed both `from` and `from_user_id` on inbound messages and confirmed the same participant in status notifications. Phone-based delivery and callback correlation succeeded. BSUID-only sends returned `131030` both through n8n and directly against Meta. The cause remains unconfirmed. Deterministic tests cover the BSUID-only request shape; successful live delivery using it was not verified.
 
-### Developer actions
+### Integration runbook
 
-- **[Developer]** Import and configure the workflows in the existing n8n instance.
-- **[Developer]** Bind real credentials and verify node configuration.
-- **[Developer]** Export sanitized verified workflow changes when required.
-- **[Developer]** Complete development HTTPS routing and review execution-persistence and retention settings.
-
-Keep live integration restricted to controlled verification until Task 8.
+The [n8n runbook](../../../../integrations/n8n/README.md) records the reproducible import and configuration steps, local services and HTTPS routing, Meta credential diagnosis and replacement, and inbound replay procedure. The repository workflow definitions remain inactive and sanitized. Keep live integration restricted to controlled verification until Task 8.
 
 ## Acceptance criteria
 
 - Both workflows are importable and follow the approved contracts.
 - Provider messages and status events reach the correct Laravel interfaces.
+- With both identifiers available, one Graph request uses `to` and the callback correlates to the same attempt. Without a phone, the BSUID-only request shape is verified independently of provider acceptance.
 - Failed inbound forwarding remains visible and safely replayable.
 - Outbound workflows never automatically repeat provider sends.
 - Workflow definitions and documentation contain no real credentials or unnecessary personal data.
@@ -1004,6 +1008,7 @@ Keep live integration restricted to controlled verification until Task 8.
 
 - Workflow structure and contract consistency.
 - Event classification and normalization.
+- Phone capture, stable addressing on duplicate replay and authorized retries, and mutually exclusive `to`/`recipient` payloads.
 - Multiple relevant events within a provider notification.
 - Authentication and invalid-payload rejection.
 - Simulated forwarding failure and safe duplicate replay.
@@ -1011,7 +1016,36 @@ Keep live integration restricted to controlled verification until Task 8.
 - Verification that outbound automatic retry is disabled.
 - Verification of the applicable Task 1 configuration findings and authenticated HTTPS connectivity.
 
-Report live checks requiring Developer execution instead of claiming unverified success.
+### Automated verification results
+
+- Previously reported successful: focused Laravel tests, migration verification, all six n8n workflow tests, and Pint checks.
+- Complete backend test suite (Developer-verified): 945 tests passed, with 9,551 assertions in 413.74 seconds and no failures.
+
+## Execution results — 2026-12-09
+
+### Developer-verified integration
+
+- Both workflows were imported, configured, published and exercised on the existing n8n instance. Meta App webhook registration and WABA subscription were verified. Unsigned and incorrectly signed synthetic notifications did not reach Laravel; correctly signed synthetic notifications and real Meta notifications were processed by the native WhatsApp Trigger.
+- Authenticated HTTPS connectivity was verified in both directions. Both Laravel endpoints and the outbound n8n webhook rejected missing or incorrect credentials. Authenticated invalid payloads reached request validation.
+- Real inbound WhatsApp messages were normalized and persisted. Transient forwarding failures triggered the configured bounded retries. Failed production executions retained their input and were recovered using the documented manual replay procedure. Replaying an already accepted message returned `200 duplicate` without creating another Conversation turn.
+- Previously stored executions survived an n8n restart. A representative abrupt interruption also left a recoverable failed execution.
+- Real AI-generated replies were received on WhatsApp. PostgreSQL recorded the corresponding deliveries as `delivered`, each with one authorized attempt, a provider message identifier and the appropriate delivery timestamps. The callback attempt UUID and provider message identifier both matched the persisted delivery.
+- Running only the `default` worker left outbound deliveries pending. Starting the dedicated `whatsapp-delivery` worker processed multiple queued `SendWhatsAppMessage` Jobs; only one provider attempt was authorized for the observed rejected delivery.
+- Provider credential failures were recorded as terminal rejections without uncontrolled retries. Communication resumed after credential repair and the existing integration resume command.
+
+### Batched notification — n8n execution #64
+
+On December 9, 2026, the workflow processed a signed notification containing an already accepted inbound message, a status notification for an unknown delivery, and a status notification for a known delivery. The final workflow result was:
+
+`Laravel forwarding failed for 1/3 events: {"status:404":1}`
+
+This was expected. All three events were processed despite the unknown delivery returning `404`. The `404` did not trigger automatic forwarding retries.
+
+### Credentials and execution retention
+
+The Developer created a System User in the existing Meta Business portfolio and assigned access to the App, Test WhatsApp Account and Test Messaging Account. The token had no scheduled expiration. The Developer verified its validity and expiration settings in Meta Access Token Debugger, tested it directly against the Graph API, and verified end-to-end WhatsApp communication after configuring the existing n8n Header Auth credential. Errors `10` and `190` occurred during configuration; the precise causes of all intermediate failures were not independently isolated. The runbook records the working permissions; the minimum production permission set remains unestablished.
+
+The Developer chose to retain successful and failed inbound executions on the development instance for debugging and controlled demonstrations, using the instance's default retention settings. The runbook distinguishes this setting from the sanitized exports and production recommendations and documents access restrictions for retained data. The interruption checks demonstrate that retained data can be recovered in the observed cases. They do not establish recovery for every interruption or eliminate the potential loss window between acknowledgement to Meta and durable execution persistence.
 
 **Stop after Task 7.**
 
@@ -1079,7 +1113,7 @@ Using the Meta test number and authorized test recipients:
 
 Complete or confirm the following during controlled integration verification:
 
-- Verify BSUID-only outbound addressing, required identity scope and behavior without a provider-exposed telephone number where the environment permits. Resolve any remaining identity limitation according to section 2.3.
+- Verify the phone-first path and callback correlation with an authorized real test recipient. Verify the BSUID-only path with deterministic tests and live where the environment permits. Record any remaining BSUID-only delivery or identity-scope limitation explicitly and bring it to the Developer for final acceptance.
 - Confirm that valid provider notifications are processed and unsigned, incorrectly signed or modified notifications cannot reach Laravel.
 - Verify authenticated HTTPS communication in both directions using the definitive interfaces.
 - Verify actual webhook acknowledgement timing relative to execution persistence, bounded inbound forwarding retries, production failed-execution retention and representative process-interruption behavior.

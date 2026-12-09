@@ -4,8 +4,11 @@
     "servers": {
       "laravel-boost": {
         "type": "local",
-        "command": ["php", "artisan", "boost:mcp"],
-        "cwd": "backend"
+        "command": [
+          "sh",
+          "-c",
+          "repo_root=$(git rev-parse --show-toplevel) && cd \"$repo_root/backend\" && exec php artisan boost:mcp"
+        ]
       }
     }
   }

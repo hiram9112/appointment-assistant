@@ -23,6 +23,7 @@ final class WhatsAppInboundRequest extends FormRequest
         return [
             'phone_number_id' => $identifier,
             'sender_id' => $identifier,
+            'sender_phone' => ['bail', 'sometimes', 'required', 'string', 'regex:/\A[0-9]{1,15}\z/'],
             'message_id' => $identifier,
             'message_type' => ['bail', 'required', 'string', Rule::in([
                 'text', 'audio', 'image', 'video', 'document', 'location', 'sticker', 'contacts',

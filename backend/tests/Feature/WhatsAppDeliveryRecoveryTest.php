@@ -23,6 +23,8 @@ class WhatsAppDeliveryRecoveryTest extends TestCase
 
     private const Webhook = 'https://n8n.example.test/webhook/appointment-assistant/whatsapp/send';
 
+    private const SenderPhone = '12025550104';
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -70,6 +72,11 @@ class WhatsAppDeliveryRecoveryTest extends TestCase
         Queue::assertNotPushed(SendWhatsAppMessage::class);
         Http::assertSentCount(3);
         $this->assertCount(3, array_unique($attemptIds));
+        foreach (Http::recorded() as $index => [$request]) {
+            $this->assertSame((string) $delivery->id, $request['delivery_id']);
+            $this->assertSame($attemptIds[$index], $request['attempt_id']);
+            $this->assertSame(self::SenderPhone, $request['recipient_phone']);
+        }
         $this->assertSame('retry_exhausted', $delivery->refresh()->terminal_reason);
         $this->assertNotNull($delivery->terminal_at);
         $this->assertNull($delivery->next_attempt_at);
@@ -91,6 +98,7 @@ class WhatsAppDeliveryRecoveryTest extends TestCase
         $this->assertSame('retry_exhausted', $delivery->refresh()->terminal_reason);
     }
 
+    #[TestWith(['131030', 200, WhatsAppDeliveryState::Failed, 'provider_rejected'])]
     #[TestWith(['131031', 200, WhatsAppDeliveryState::Failed, 'provider_rejected'])]
     #[TestWith(['131000', 200, WhatsAppDeliveryState::Uncertain, null])]
     #[TestWith(['131016', 200, WhatsAppDeliveryState::Uncertain, null])]
@@ -177,6 +185,7 @@ class WhatsAppDeliveryRecoveryTest extends TestCase
         app(AcceptWhatsAppInboundMessage::class)->handle(Business::factory()->create(), [
             'phone_number_id' => '00100',
             'sender_id' => 'US.TEST-SENDER',
+            'sender_phone' => self::SenderPhone,
             'message_id' => $message,
             'message_type' => 'image',
         ]);
