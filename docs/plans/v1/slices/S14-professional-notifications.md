@@ -1,6 +1,6 @@
 # S14 — Professional notifications
 
-**Status:** Active  
+**Status:** Done\
 **Depends on:** S05, S07, S08, S13  
 **Covers:** FR-10; BR-10
 
@@ -125,7 +125,7 @@ Do not reconstruct historical notification content from mutable Appointment, Cus
 
 Keep the template mapping small and explicit.
 
-The Developer must verify the approved template names, the exact shared Spanish provider code and the parameter contracts before live delivery. The earlier English-language submission must be corrected or given an approved Spanish variant.
+The Developer must verify the approved template names, the exact shared Spanish provider code and the parameter contracts before live delivery. The Spanish variant created for the earlier English-language submission is awaiting approval.
 
 Do not assume the provider language code from the WhatsApp Manager display label.
 
@@ -606,34 +606,86 @@ Review the implementation against FR-10, BR-10 and the agreed S14 design.
 
 Use provider fakes for normal automated tests.
 
-## Manual verification
+## Verification results — 2026-12-10
 
-The following actions are performed by the Developer.
+- **Backend:** `COMPOSER_PROCESS_TIMEOUT=0 composer test` passed all 1,007
+  tests (10,019 assertions) against PostgreSQL and Redis. The successful run
+  followed a runner timeout and a retry that encountered schema collisions
+  on the shared test database. `composer lint` and `composer validate`
+  passed.
+- **n8n:** `node --test integrations/n8n/workflows.test.cjs` passed all nine
+  workflow tests, covering the four template payloads, phone-only callback
+  correlation and reactive text regression cases.
+- **Local runtime:** `vendor/bin/phpunit tests/Feature/WhatsAppRuntimeTest.php`
+  passed (50 assertions). It exercised both Redis queues, the scheduler, and
+  Customer confirmation and recovery with provider fakes. `php artisan
+  schedule:list --no-interaction --env=testing` showed 30-second WhatsApp
+  delivery and 60-second Conversation reconciliation. The worker also
+  started and exited successfully on an isolated empty Redis queue.
+- **FR-10:** Reviewed the four template mappings and the Laravel–n8n
+  contract. Both reassignment recipients are selected from the audit, with
+  the old slot sent to the previous Professional and the new slot sent to the
+  new Professional. The persisted payload carries the Service and the
+  Business-local date and time for each change.
+- **BR-10 and S14 delivery design:** Reviewed the Appointment transaction,
+  after-commit handoff, claim and reconciliation paths, and callback handling.
+  PostgreSQL stores the Appointment change, audit and notification obligations
+  atomically. The shared worker orders Professional sends by audit within
+  each Appointment/Professional pair. Delivery failures leave committed
+  Appointments intact, and Professional failures cannot interrupt Customer
+  Conversations or suspend the sender. Provider acceptance and confirmed
+  delivery are recorded separately.
 
-### [Developer] Template configuration
+## Dependency maintenance
 
-Verify that all four templates are approved and available to the configured WhatsApp sender.
+`composer audit --locked --no-interaction` returned two medium-severity
+advisories for the existing locked `nesbot/carbon` 3.15.1 dependency
+(CVE-2026-141398 and CVE-2026-140253). These remain a separate maintenance
+concern.
 
-Confirm:
+## Developer verification — 2026-12-10
 
-- template names;
-- the exact shared Spanish provider code matches the code in the notification component;
-- parameter order;
-- approved content.
+- The Developer created the Spanish variant of
+  `professional_appointment_rescheduled` with all six ordered body parameters,
+  including the Customer name. Meta template approval remains pending. The
+  other three templates cannot currently be edited while they are under review.
+- The Developer updated the existing deployed n8n outbound workflow in place
+  by replacing only the JavaScript in **Validate send request**. Credentials,
+  connections, workflow identity and webhook configuration were preserved.
+  The updated workflow was published and the local database migrations were
+  applied.
+- The Developer successfully verified the existing reactive WhatsApp Customer
+  flow. PostgreSQL delivery ID `28` recorded `source = reactive`,
+  `state = delivered`, one delivery attempt, a persisted provider message ID,
+  valid acceptance and delivery timestamps, and no terminal failure. Delivery
+  was confirmed two seconds after provider acceptance.
 
-Correct the template accidentally registered with English as its language or create its approved Spanish variant.
+### Accepted residual limitation
 
-### [Developer] Workflow deployment and recipient configuration
+The Developer explicitly accepts the outstanding external verification
+limitation as of December 10, 2026, so V1 development can continue. Meta
+approval for all four templates, the exact Spanish provider language code,
+actual Professional message receipt, and callback correlation in PostgreSQL
+remain unverified. The reactive delivery above confirms the Customer flow.
 
-Deploy the updated backward-compatible outbound workflow using the existing n8n instance and integration credentials.
+### [Developer] Remaining actions
 
-Apply the reviewed database migrations and configure authorized Professional test phone numbers.
+Keep `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false` until steps 1–4
+are complete.
 
-The existing Meta test sender and the Developer's own authorized phone may be used.
-
-Do not require separate real phone numbers for every reference Professional. Automated tests must verify distinct recipient selection and reassignment behavior.
-
-Configure test recipients only after the complete proactive delivery path is available.
+1. Obtain final Meta approval for all four templates with the updated
+   Customer name parameter. Confirm the template names, approved Spanish
+   content, parameter order, and availability to the configured sender.
+2. Verify the exact shared Spanish provider language code against Laravel's
+   `es` and correct the implementation if necessary.
+3. Inspect existing pending Professional deliveries and their stored
+   recipient and template snapshots before enabling live sends.
+4. Configure authorized Professional test recipients. The existing Meta test
+   sender and the Developer's own authorized phone may be used. Automated
+   tests cover distinct recipients and both sides of reassignment.
+5. Enable Professional notifications.
+6. Complete the live smoke test below and verify actual receipt and callback
+   correlation.
 
 ### [Developer] Live smoke test
 
@@ -653,7 +705,8 @@ Verify:
 - actual message receipt;
 - corresponding provider delivery evidence and attempt correlation in PostgreSQL.
 
-Verify that the existing Customer conversational flow continues to operate through the same WhatsApp sender.
+Recheck the existing Customer conversational flow through the same WhatsApp
+sender after enabling Professional notifications.
 
 Restore temporary test phone configuration when appropriate.
 
@@ -689,6 +742,7 @@ S14 is complete when:
 - Live template delivery is verified, or unresolved external verification limitations are explicitly documented and accepted by the Developer.
 - No unrelated or future-slice functionality has been introduced.
 
-The Developer reviews and accepts the implementation before marking S14 as `Done` in `docs/plans/v1/v1.md`.
+S14 is **Done** for V1 development as of December 10, 2026, with the
+[explicitly accepted residual limitation](#accepted-residual-limitation).
 
 Do not create a Git commit or change Git state. The Developer controls repository history.
