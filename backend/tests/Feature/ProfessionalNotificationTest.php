@@ -408,6 +408,35 @@ class ProfessionalNotificationTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_exact_lead_time_reminder_is_persisted_and_excluded_from_all_existing_send_paths(): void
+    {
+        [$business, $customer, $service, $professional] = $this->schedule();
+        $business->update(['customer_reminders_enabled' => true, 'customer_reminder_minutes' => 1440]);
+        $professional->update(['notification_phone' => null]);
+        $this->travelTo('2027-03-21 10:00:00 UTC');
+        $webhook = 'https://n8n.example.test/send';
+        config([
+            'whatsapp.outbound_url' => $webhook,
+            'whatsapp.outbound_token' => 'test-only',
+            'whatsapp.professional_notifications.enabled' => true,
+        ]);
+        Http::preventStrayRequests();
+        Http::fake([$webhook => Http::response()]);
+        Queue::fake([SendWhatsAppMessage::class]);
+
+        $this->assertInstanceOf(Appointment::class, $this->create($business, $customer, $service, $professional));
+        $reminder = WhatsAppMessageDelivery::query()->where('source', 'customer_reminder')->sole();
+        $this->assertTrue($reminder->scheduled_at->equalTo(now()));
+        $this->assertSame(WhatsAppDeliveryState::Pending, $reminder->state);
+
+        app(SendWhatsAppDelivery::class)->handle($reminder->id);
+        app(ReconcileWhatsAppDeliveries::class)();
+
+        $this->assertSame($reminder->getAttributes(), $reminder->fresh()->getAttributes());
+        Queue::assertNotPushed(SendWhatsAppMessage::class);
+        Http::assertNothingSent();
+    }
+
     private function assertNotificationInsertFails(callable $operation): void
     {
         try {

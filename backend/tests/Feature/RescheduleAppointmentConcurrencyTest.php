@@ -235,15 +235,16 @@ class RescheduleAppointmentConcurrencyTest extends TestCase
                 $availability = new App\Application\Availability\CalculateAvailability($occupancy);
                 $audit = new App\Application\Appointment\AppendAppointmentAudit;
                 $notifications = new App\Application\Appointment\RecordProfessionalNotifications;
+                $reminders = app(App\Application\Appointment\RecordCustomerReminders::class);
                 $business = App\Models\Business::findOrFail($argv[1]);
                 if ($argv[5] === 'create') {
-                    $result = (new App\Application\Appointment\CreateAppointment($availability, $audit, $notifications))->handle($business, (int) $argv[2], (int) $argv[3], (int) $argv[4], new DateTimeImmutable($argv[7]), 'system', 'race', 'test');
+                    $result = (new App\Application\Appointment\CreateAppointment($availability, $audit, $notifications, $reminders))->handle($business, (int) $argv[2], (int) $argv[3], (int) $argv[4], new DateTimeImmutable($argv[7]), 'system', 'race', 'test');
                 } elseif ($argv[5] === 'cancel') {
-                    $result = (new App\Application\Appointment\CancelAppointment($audit, $notifications))->handle($business, (int) $argv[2], (int) $argv[6], 'system', 'race', 'test');
+                    $result = (new App\Application\Appointment\CancelAppointment($audit, $notifications, $reminders))->handle($business, (int) $argv[2], (int) $argv[6], 'system', 'race', 'test');
                 } elseif ($argv[5] === 'attendance') {
-                    $result = (new App\Application\Appointment\RecordAppointmentAttendance($audit))->handle($business, (int) $argv[6], $argv[7], 'system', 'race', 'test');
+                    $result = (new App\Application\Appointment\RecordAppointmentAttendance($audit, $reminders))->handle($business, (int) $argv[6], $argv[7], 'system', 'race', 'test');
                 } else {
-                    $result = (new App\Application\Appointment\RescheduleAppointment($availability, $audit, $notifications))->handle($business, (int) $argv[2], (int) $argv[6], new DateTimeImmutable($argv[7]), null, 'system', 'race', 'test');
+                    $result = (new App\Application\Appointment\RescheduleAppointment($availability, $audit, $notifications, $reminders))->handle($business, (int) $argv[2], (int) $argv[6], new DateTimeImmutable($argv[7]), null, 'system', 'race', 'test');
                 }
                 fwrite(STDOUT, ($result instanceof App\Models\Appointment ? 'success' : $result->name)."\n");
             } catch (Throwable $e) {

@@ -131,11 +131,16 @@ class ConfirmAppointmentProposalTest extends TestCase
         return ['create' => ['create'], 'reschedule' => ['reschedule'], 'cancel' => ['cancel']];
     }
 
-    public function test_professional_handoff_waits_for_outer_commit_and_confirmation_replay_adds_no_rows(): void
+    public function test_proactive_obligations_follow_outer_rollback_and_confirmation_replay_adds_no_rows(): void
     {
         $proposal = $this->pending('create');
         $this->professional->update(['notification_phone' => '+12025550180']);
-        config(['whatsapp.business_phone_number_map' => ['100' => $this->business->id]]);
+        $this->customer->update(['phone' => '+34612345678']);
+        $this->business->update(['customer_reminders_enabled' => true, 'customer_reminder_minutes' => 1440]);
+        config([
+            'whatsapp.business_phone_number_map' => ['100' => $this->business->id],
+            'whatsapp.professional_notifications.senders' => [],
+        ]);
         Queue::fake([SendWhatsAppMessage::class]);
         Event::listen(WhatsAppDeliveryReady::class, function (WhatsAppDeliveryReady $event) use ($proposal): void {
             $this->assertSame(0, DB::transactionLevel());
@@ -148,6 +153,7 @@ class ConfirmAppointmentProposalTest extends TestCase
         try {
             $this->assertSame('created', $this->invoke(['decision' => 'confirm'])['outcome']);
             $this->assertDatabaseHas('whatsapp_message_deliveries', ['source' => 'professional']);
+            $this->assertDatabaseHas('whatsapp_message_deliveries', ['source' => 'customer_reminder']);
             Queue::assertNotPushed(SendWhatsAppMessage::class);
         } finally {
             DB::rollBack();
@@ -156,6 +162,7 @@ class ConfirmAppointmentProposalTest extends TestCase
         $this->assertDatabaseCount('appointments', 0);
         $this->assertDatabaseCount('appointment_audits', 0);
         $this->assertDatabaseMissing('whatsapp_message_deliveries', ['source' => 'professional']);
+        $this->assertDatabaseMissing('whatsapp_message_deliveries', ['source' => 'customer_reminder']);
         $this->assertSame(AppointmentProposalState::Pending, $proposal->fresh()->state);
         $this->assertNull($proposal->fresh()->result);
         Queue::assertNotPushed(SendWhatsAppMessage::class);
@@ -171,6 +178,10 @@ class ConfirmAppointmentProposalTest extends TestCase
         $this->assertDatabaseCount('appointments', 1);
         $this->assertDatabaseCount('appointment_audits', 1);
         $delivery = WhatsAppMessageDelivery::query()->where('source', 'professional')->sole();
+        $reminder = WhatsAppMessageDelivery::query()->where('source', 'customer_reminder')->sole();
+        $this->assertSame($delivery->appointment_audit_id, $reminder->appointment_audit_id);
+        $this->assertSame('+34612345678', $reminder->recipient_phone);
+        $this->assertSame(WhatsAppDeliveryState::Pending, $reminder->state);
         Queue::assertPushedOnce(SendWhatsAppMessage::class);
         Queue::assertPushedOn('whatsapp-delivery', SendWhatsAppMessage::class, ['deliveryId' => $delivery->id]);
     }

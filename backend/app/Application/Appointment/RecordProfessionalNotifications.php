@@ -2,6 +2,7 @@
 
 namespace App\Application\Appointment;
 
+use App\Application\WhatsApp\ProactiveWhatsAppSender;
 use App\Application\WhatsApp\WhatsAppDeliveryReady;
 use App\Application\WhatsApp\WhatsAppDeliveryState;
 use App\Models\AppointmentAudit;
@@ -9,7 +10,6 @@ use App\Models\Business;
 use App\Models\Customer;
 use App\Models\Professional;
 use App\Models\WhatsAppMessageDelivery;
-use DateTimeImmutable;
 use DateTimeZone;
 use LogicException;
 
@@ -41,56 +41,18 @@ final class RecordProfessionalNotifications
             $business->services()->findOrFail($after['service_id'])->name,
         ];
         $timezone = new DateTimeZone($business->timezone);
-        $sender = $this->sender($business->id);
+        $sender = ProactiveWhatsAppSender::forBusiness($business->id);
 
         if ($reassigned) {
             $this->persist($business, $audit, $before['professional_id'], $sender, 'professional_appointment_unassigned', [
-                ...$commonParameters, ...$this->slot($before, $timezone),
+                ...$commonParameters, ...AppointmentTemplateSlot::format($before, $timezone),
             ]);
         }
 
-        $previousSlot = $template === 'professional_appointment_rescheduled' ? $this->slot($before, $timezone) : [];
+        $previousSlot = $template === 'professional_appointment_rescheduled' ? AppointmentTemplateSlot::format($before, $timezone) : [];
         $this->persist($business, $audit, $after['professional_id'], $sender, $template, [
-            ...$commonParameters, ...$previousSlot, ...$this->slot($after, $timezone),
+            ...$commonParameters, ...$previousSlot, ...AppointmentTemplateSlot::format($after, $timezone),
         ]);
-    }
-
-    /**
-     * @param  array{starts_at: string, ends_at: string}  $snapshot
-     * @return array{string, string}
-     */
-    private function slot(array $snapshot, DateTimeZone $timezone): array
-    {
-        $start = (new DateTimeImmutable($snapshot['starts_at']))->setTimezone($timezone);
-        $end = (new DateTimeImmutable($snapshot['ends_at']))->setTimezone($timezone);
-
-        return [$start->format('d/m/Y'), $start->format('H:i').'–'.$end->format('H:i')];
-    }
-
-    /** @return array{phone_number_id: ?string, reason: ?string} */
-    private function sender(int $businessId): array
-    {
-        $senderMap = config('whatsapp.business_phone_number_map');
-        $selections = config('whatsapp.professional_notifications.senders');
-        if ($selections === null) {
-            return ['phone_number_id' => null, 'reason' => 'invalid_sender'];
-        }
-        if (array_key_exists($businessId, $selections)) {
-            $selected = $selections[$businessId];
-            if (! is_string($selected) || ($senderMap[$selected] ?? null) !== $businessId) {
-                return ['phone_number_id' => null, 'reason' => 'invalid_sender'];
-            }
-        } else {
-            $registered = array_keys($senderMap, $businessId, strict: true);
-            if (count($registered) !== 1) {
-                return ['phone_number_id' => null, 'reason' => $registered === [] ? 'missing_sender' : 'ambiguous_sender'];
-            }
-            $selected = (string) $registered[0];
-        }
-
-        return preg_match('/\A[0-9]{1,255}\z/', $selected) === 1
-            ? ['phone_number_id' => $selected, 'reason' => null]
-            : ['phone_number_id' => null, 'reason' => 'invalid_sender'];
     }
 
     /**

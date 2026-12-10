@@ -17,6 +17,7 @@ final class CreateAppointment
         private CalculateAvailability $availability,
         private AppendAppointmentAudit $audit,
         private RecordProfessionalNotifications $notifications,
+        private RecordCustomerReminders $reminders,
     ) {}
 
     /** Actor and source must come from a trusted application caller. */
@@ -41,6 +42,7 @@ final class CreateAppointment
 
                 $start = $startsAt->setTimezone(new DateTimeZone('UTC'));
                 $start = $start->setTime((int) $start->format('H'), (int) $start->format('i'), (int) $start->format('s'));
+                $operationTime = DateTimeImmutable::createFromInterface(now());
                 if ($this->availability->handle($business, $service, $professional, $start, $start) === []) {
                     return CreateAppointmentOutcome::SlotUnavailable;
                 }
@@ -60,6 +62,7 @@ final class CreateAppointment
 
                 $audit = $this->audit->created($appointment, $actorType, $actorId, $source);
                 $this->notifications->handle($business, $audit);
+                $this->reminders->handle($business, $audit, $operationTime);
 
                 return $appointment;
             }, attempts: 3);

@@ -61,7 +61,7 @@ final class RecordWhatsAppDeliveryStatus
         }
 
         $phoneNumberId = $delivery->senderPhoneNumberId();
-        // Serialize provider reference bindings across both sources for this sender.
+        // Serialize provider reference bindings across delivery sources for this sender.
         DB::select("select pg_advisory_xact_lock(hashtext('whatsapp_delivery_provider_reference'), hashtext(?))", [
             json_encode([$phoneNumberId, $providerMessageId], JSON_THROW_ON_ERROR),
         ]);

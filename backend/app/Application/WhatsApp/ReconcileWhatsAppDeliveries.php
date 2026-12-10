@@ -38,6 +38,7 @@ final class ReconcileWhatsAppDeliveries
     {
         $maxAttempts = $this->lifecycle->maxAttempts();
         $expired = WhatsAppMessageDelivery::query()->with('inboundEvent')->whereNull('terminal_at')
+            ->where('source', '<>', WhatsAppMessageDelivery::CustomerReminderSource)
             ->where(fn (Builder $states) => $states
                 ->where(fn (Builder $sending) => $sending->where('state', WhatsAppDeliveryState::Sending)
                     ->where('claimed_until', '<=', $now))

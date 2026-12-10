@@ -15,6 +15,8 @@ class WhatsAppMessageDelivery extends Model
 
     public const ProfessionalSource = 'professional';
 
+    public const CustomerReminderSource = 'customer_reminder';
+
     protected $table = 'whatsapp_message_deliveries';
 
     protected $attributes = ['source' => self::ReactiveSource, 'state' => 'pending', 'attempt_count' => 0];
@@ -22,7 +24,7 @@ class WhatsAppMessageDelivery extends Model
     protected $fillable = [
         'source', 'inbound_event_id', 'ai_turn_id', 'assistant_message_id', 'content',
         'appointment_audit_id', 'professional_id', 'phone_number_id', 'recipient_phone',
-        'template_name', 'template_language', 'template_parameters',
+        'template_name', 'template_language', 'template_parameters', 'scheduled_at',
     ];
 
     protected function casts(): array
@@ -39,6 +41,7 @@ class WhatsAppMessageDelivery extends Model
             'terminal_handled_at' => 'immutable_datetime',
             'terminal_blocks_successors' => 'boolean',
             'template_parameters' => 'array',
+            'scheduled_at' => 'immutable_datetime',
         ];
     }
 
@@ -51,7 +54,8 @@ class WhatsAppMessageDelivery extends Model
     #[Scope]
     protected function readyToSend(Builder $query, CarbonInterface $now, int $maxAttempts): void
     {
-        $query->whereNull('terminal_at')->where('attempt_count', '<', $maxAttempts)
+        $query->where('source', '<>', self::CustomerReminderSource)
+            ->whereNull('terminal_at')->where('attempt_count', '<', $maxAttempts)
             ->where(fn (Builder $states) => $states->where('state', WhatsAppDeliveryState::Pending)
                 ->orWhere(fn (Builder $retry) => $retry->where('state', WhatsAppDeliveryState::Failed)
                     ->where('next_attempt_at', '<=', $now)));
@@ -59,7 +63,7 @@ class WhatsAppMessageDelivery extends Model
 
     public function senderPhoneNumberId(): ?string
     {
-        return $this->source === self::ProfessionalSource ? $this->phone_number_id : $this->inboundEvent->phone_number_id;
+        return $this->source === self::ReactiveSource ? $this->inboundEvent->phone_number_id : $this->phone_number_id;
     }
 
     public function inboundEvent(): BelongsTo

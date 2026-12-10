@@ -59,9 +59,12 @@ class ProfessionalNotificationLedgerTest extends TestCase
         ]);
         $delivery = WhatsAppMessageDelivery::sole();
         $migration = require database_path('migrations/2026_12_09_163654_add_professional_notifications_to_whatsapp_deliveries.php');
+        $reminderMigration = require database_path('migrations/2026_12_10_144156_add_customer_reminders_to_whatsapp_deliveries.php');
 
+        $reminderMigration->down();
         $migration->down();
         $migration->up();
+        $reminderMigration->up();
 
         $this->assertSame($delivery->getAttributes(), $delivery->fresh()->getAttributes());
         $this->assertSame('reactive', $delivery->fresh()->source);

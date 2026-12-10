@@ -17,6 +17,7 @@ final class RescheduleAppointment
         private CalculateAvailability $availability,
         private AppendAppointmentAudit $audit,
         private RecordProfessionalNotifications $notifications,
+        private RecordCustomerReminders $reminders,
     ) {}
 
     /** Customer identity, actor and source must come from a trusted application caller. */
@@ -82,6 +83,7 @@ final class RescheduleAppointment
                 $appointment->refresh();
                 $audit = $this->audit->handle($appointment, 'rescheduled', $actorType, $actorId, $source, $before, $this->snapshot($appointment), $lateNotice, $operationTime);
                 $this->notifications->handle($business, $audit);
+                $this->reminders->handle($business, $audit, $operationTime);
 
                 return $appointment;
             }, attempts: 3);

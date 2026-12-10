@@ -13,6 +13,7 @@ final class CancelAppointment
     public function __construct(
         private AppendAppointmentAudit $audit,
         private RecordProfessionalNotifications $notifications,
+        private RecordCustomerReminders $reminders,
     ) {}
 
     /** Customer identity, actor and source must come from a trusted application caller. */
@@ -45,6 +46,7 @@ final class CancelAppointment
             $appointment->refresh();
             $audit = $this->audit->handle($appointment, 'cancelled', $actorType, $actorId, $source, $before, $this->snapshot($appointment), $lateNotice, $operationTime);
             $this->notifications->handle($business, $audit);
+            $this->reminders->handle($business, $audit, $operationTime);
 
             return $appointment;
         }, attempts: 3);
