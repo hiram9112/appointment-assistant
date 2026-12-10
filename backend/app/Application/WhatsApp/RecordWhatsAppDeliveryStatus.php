@@ -37,7 +37,7 @@ final class RecordWhatsAppDeliveryStatus
         return $this->lifecycle->updateUnderLock($candidates->first(), function (WhatsAppMessageDelivery $delivery) use (
             $event, $phoneNumberId, $providerMessageId, $attemptId
         ): ?string {
-            if ($delivery->inboundEvent->phone_number_id !== $phoneNumberId
+            if ($delivery->senderPhoneNumberId() !== $phoneNumberId
                 || ($attemptId !== '' && $delivery->attempt_id !== $attemptId)
                 || ($attemptId === '' && $delivery->provider_message_id !== $providerMessageId)) {
                 return 'conflicting_reference';
@@ -48,7 +48,7 @@ final class RecordWhatsAppDeliveryStatus
         });
     }
 
-    /** Apply provider evidence with the participant and delivery row already locked. */
+    /** Apply provider evidence with the delivery row locked (and the participant lock for reactive replies). */
     public function applyEvidence(
         WhatsAppMessageDelivery $delivery,
         string $providerMessageId,
@@ -60,8 +60,8 @@ final class RecordWhatsAppDeliveryStatus
             return false;
         }
 
-        $phoneNumberId = $delivery->inboundEvent->phone_number_id;
-        // The phone number is on the inbound record. Serialize new bindings across participants within that scope.
+        $phoneNumberId = $delivery->senderPhoneNumberId();
+        // Serialize provider reference bindings across both sources for this sender.
         DB::select("select pg_advisory_xact_lock(hashtext('whatsapp_delivery_provider_reference'), hashtext(?))", [
             json_encode([$phoneNumberId, $providerMessageId], JSON_THROW_ON_ERROR),
         ]);
@@ -93,13 +93,16 @@ final class RecordWhatsAppDeliveryStatus
             $delivery->state = WhatsAppDeliveryState::Failed;
             $this->lifecycle->markTerminal($delivery, 'provider_delivery_failed', $now);
         } else {
-            if ($delivery->accepted_at === null && $delivery->terminal_at === null) {
+            if ($delivery->source === WhatsAppMessageDelivery::ReactiveSource
+                && $delivery->accepted_at === null && $delivery->terminal_at === null) {
                 $this->associateWaitingConversation($delivery->inboundEvent);
             }
             $delivery->state = $status === 'sent' ? WhatsAppDeliveryState::Accepted : WhatsAppDeliveryState::Delivered;
             if ($delivery->state === WhatsAppDeliveryState::Delivered) {
                 $delivery->delivered_at = $now;
-                $delivery->delivery_evidence_order = WhatsAppInboundEvent::nextParticipantOrder();
+                if ($delivery->source === WhatsAppMessageDelivery::ReactiveSource) {
+                    $delivery->delivery_evidence_order = WhatsAppInboundEvent::nextParticipantOrder();
+                }
             }
             if ($delivery->terminal_at === null) {
                 $delivery->provider_error_code = null;
@@ -128,6 +131,7 @@ final class RecordWhatsAppDeliveryStatus
     private function withProviderReference(string $phoneNumberId, string $providerMessageId): Builder
     {
         return WhatsAppMessageDelivery::query()->where('provider_message_id', $providerMessageId)
-            ->whereRelation('inboundEvent', 'phone_number_id', $phoneNumberId);
+            ->where(fn (Builder $sender) => $sender->where('phone_number_id', $phoneNumberId)
+                ->orWhere(fn (Builder $reactive) => $reactive->whereRelation('inboundEvent', 'phone_number_id', $phoneNumberId)));
     }
 }

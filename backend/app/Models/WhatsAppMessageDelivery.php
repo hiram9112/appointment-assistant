@@ -57,6 +57,11 @@ class WhatsAppMessageDelivery extends Model
                     ->where('next_attempt_at', '<=', $now)));
     }
 
+    public function senderPhoneNumberId(): ?string
+    {
+        return $this->source === self::ProfessionalSource ? $this->phone_number_id : $this->inboundEvent->phone_number_id;
+    }
+
     public function inboundEvent(): BelongsTo
     {
         return $this->belongsTo(WhatsAppInboundEvent::class);

@@ -41,6 +41,33 @@ final class WhatsAppWorkEligibility
 
     public function eligibleDeliveries(EloquentBuilder $query): EloquentBuilder
     {
+        if (! config('whatsapp.professional_notifications.enabled')) {
+            return $this->eligibleReactiveDeliveries($query);
+        }
+
+        return $query->where(fn (EloquentBuilder $sources) => $sources
+            ->where($this->eligibleReactiveDeliveries(...))
+            ->orWhere($this->eligibleProfessionalDeliveries(...)));
+    }
+
+    private function eligibleProfessionalDeliveries(EloquentBuilder $query): EloquentBuilder
+    {
+        return $query->where('source', WhatsAppMessageDelivery::ProfessionalSource)
+            ->whereNotExists(fn (Builder $suspension) => $suspension->from('whatsapp_channel_suspensions')
+                ->whereColumn('phone_number_id', 'whatsapp_message_deliveries.phone_number_id'))
+            // Appointment mutations serialize audit insertion and commit it with the delivery obligations.
+            ->whereHas('appointmentAudit', fn (EloquentBuilder $audit) => $audit
+                ->whereNotExists(fn (Builder $blocking) => $blocking->from('appointment_audits as preceding_audits')
+                    ->join('whatsapp_message_deliveries as preceding_deliveries', 'preceding_deliveries.appointment_audit_id', '=', 'preceding_audits.id')
+                    ->whereColumn('preceding_audits.appointment_id', 'appointment_audits.appointment_id')
+                    ->whereColumn('preceding_audits.id', '<', 'appointment_audits.id')
+                    ->whereColumn('preceding_deliveries.professional_id', 'whatsapp_message_deliveries.professional_id')
+                    ->whereNull('preceding_deliveries.terminal_at')
+                    ->whereNotIn('preceding_deliveries.state', [WhatsAppDeliveryState::Accepted, WhatsAppDeliveryState::Delivered])));
+    }
+
+    private function eligibleReactiveDeliveries(EloquentBuilder $query): EloquentBuilder
+    {
         return $query->reactive()->whereHas('inboundEvent', fn (EloquentBuilder $inbound) => $this->withoutDeliveryBarrier(
             $inbound, 'whatsapp_inbound_events.business_id', 'whatsapp_inbound_events.sender_id',
             'whatsapp_inbound_events.id', 'whatsapp_inbound_events.phone_number_id',
@@ -69,7 +96,7 @@ final class WhatsAppWorkEligibility
     {
         DB::afterCommit(function () use ($businessId, $senderId): void {
             try {
-                $deliveryId = $this->eligibleDeliveries(WhatsAppMessageDelivery::query()
+                $deliveryId = $this->eligibleReactiveDeliveries(WhatsAppMessageDelivery::query()
                     ->readyToSend(now(), (int) config('whatsapp.delivery.max_attempts'))
                     ->whereHas('inboundEvent', fn (EloquentBuilder $inbound) => $inbound
                         ->where('business_id', $businessId)->where('sender_id', $senderId)))

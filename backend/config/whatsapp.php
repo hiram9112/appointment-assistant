@@ -17,6 +17,7 @@ return [
     'outbound_url' => env('N8N_WHATSAPP_SEND_URL'),
     'business_phone_number_map' => is_object($phoneNumberMap) ? (array) $phoneNumberMap : [],
     'professional_notifications' => [
+        'enabled' => env('WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED', false) === true,
         'senders' => is_object($notificationSenders) ? (array) $notificationSenders : null,
     ],
     'delivery' => [

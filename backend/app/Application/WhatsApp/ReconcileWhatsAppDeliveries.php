@@ -37,7 +37,7 @@ final class ReconcileWhatsAppDeliveries
     private function expireDueStates(int $batchSize, CarbonInterface $now): void
     {
         $maxAttempts = $this->lifecycle->maxAttempts();
-        $expired = WhatsAppMessageDelivery::query()->reactive()->with('inboundEvent')->whereNull('terminal_at')
+        $expired = WhatsAppMessageDelivery::query()->with('inboundEvent')->whereNull('terminal_at')
             ->where(fn (Builder $states) => $states
                 ->where(fn (Builder $sending) => $sending->where('state', WhatsAppDeliveryState::Sending)
                     ->where('claimed_until', '<=', $now))

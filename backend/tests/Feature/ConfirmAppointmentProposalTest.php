@@ -23,6 +23,7 @@ use App\Application\Conversation\RegisterCustomerTool;
 use App\Application\Customer\ResolveCustomer;
 use App\Application\WhatsApp\SendWhatsAppDelivery;
 use App\Application\WhatsApp\WhatsAppDeliveryReady;
+use App\Application\WhatsApp\WhatsAppDeliveryState;
 use App\Jobs\SendWhatsAppMessage;
 use App\Models\AiTurn;
 use App\Models\Appointment;
@@ -800,6 +801,18 @@ class ConfirmAppointmentProposalTest extends TestCase
     public function test_committed_results_reach_processor_before_generation_after_provider_or_assistant_failure(string $operation, string $failure): void
     {
         $proposal = $this->pending($operation);
+        $this->professional->update(['notification_phone' => '+12025550180']);
+        $webhook = 'https://n8n.example.test/professional-send';
+        config([
+            'whatsapp.business_phone_number_map' => ['100' => $this->business->id],
+            'whatsapp.professional_notifications.senders' => [],
+            'whatsapp.professional_notifications.enabled' => true,
+            'whatsapp.outbound_url' => $webhook,
+            'whatsapp.outbound_token' => 'test-only',
+        ]);
+        Queue::fake([SendWhatsAppMessage::class]);
+        Http::preventStrayRequests();
+        Http::fake([$webhook => Http::failedConnection()]);
         $confirmation = 'Yes, please confirm that appointment operation.';
         $this->claim->inboundMessage->update(['content' => $confirmation]);
         $this->turns->fail($this->business, $this->claim);
@@ -829,6 +842,18 @@ class ConfirmAppointmentProposalTest extends TestCase
         $this->assertSame('completed', $stored['status']);
         $this->assertSame($stored, $proposal->fresh()->result);
         $this->assertSame(AiTurnState::Failed, AiTurn::findOrFail($this->claim->turnId)->state);
+        $notification = WhatsAppMessageDelivery::query()->where('source', WhatsAppMessageDelivery::ProfessionalSource)->sole();
+        $audit = AppointmentAudit::sole();
+        $this->assertSame($audit->id, $notification->appointment_audit_id);
+        $changed = Appointment::sole()->getAttributes();
+        Queue::assertPushed(SendWhatsAppMessage::class, fn (SendWhatsAppMessage $job): bool => $job->deliveryId === $notification->id);
+        app(SendWhatsAppDelivery::class)->handle($notification->id);
+        $this->assertSame(WhatsAppDeliveryState::Uncertain, $notification->refresh()->state);
+        $this->assertSame(1, $notification->attempt_count);
+        $this->assertSame($changed, Appointment::sole()->getAttributes());
+        $this->assertSame($audit->getAttributes(), AppointmentAudit::sole()->getAttributes());
+        $this->assertSame($stored, $proposal->fresh()->result);
+
         Carbon::setTestNow(AiTurn::findOrFail($this->claim->turnId)->next_attempt_at);
         $this->service->update(['name' => 'Changed catalogue', 'active' => false]);
         Appointment::sole()->update(['status' => 'completed']);

@@ -17,7 +17,7 @@ final class WhatsAppChannelSuspension
 
     public function suspendForFailure(WhatsAppMessageDelivery $delivery, ?string $code): void
     {
-        if (! in_array($code, self::ConfigurationErrors, true)) {
+        if ($delivery->source !== WhatsAppMessageDelivery::ReactiveSource || ! in_array($code, self::ConfigurationErrors, true)) {
             return;
         }
 

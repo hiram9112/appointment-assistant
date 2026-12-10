@@ -25,6 +25,7 @@ use DateTimeImmutable;
 use Illuminate\Contracts\Queue\Queue as QueueContract;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -99,6 +100,114 @@ class ProfessionalNotificationTest extends TestCase
         config(['whatsapp.business_phone_number_map' => ['300' => $business->id]]);
 
         $this->assertSame($delivery->getAttributes(), $delivery->fresh()->getAttributes());
+    }
+
+    public function test_worker_sends_creation_rescheduling_and_cancellation_in_audit_order_using_original_snapshots(): void
+    {
+        [$business, $customer, $service, $professional] = $this->schedule();
+        Queue::fake([SendWhatsAppMessage::class]);
+        $appointment = $this->create($business, $customer, $service, $professional);
+        $this->reschedule($business, $appointment, self::MovedStart);
+        app(CancelAppointment::class)->handle($business, $customer->id, $appointment->id, 'system', 'scheduler', 'internal');
+        [$created, $moved, $cancelled] = WhatsAppMessageDelivery::query()->orderBy('appointment_audit_id')->get()->all();
+        $professional->update(['notification_phone' => self::SecondPhone]);
+        $service->update(['name' => 'Servicio renombrado']);
+        $customer->update(['first_name' => 'Ana', 'last_name' => 'Martín']);
+        $webhook = 'https://n8n.example.test/send';
+        config([
+            'whatsapp.business_phone_number_map' => ['300' => $business->id],
+            'whatsapp.outbound_url' => $webhook,
+            'whatsapp.outbound_token' => 'test-only',
+            'whatsapp.professional_notifications.enabled' => true,
+        ]);
+        Http::preventStrayRequests();
+        Http::fake([$webhook => Http::sequence()
+            ->push(['status' => 'accepted', 'provider_message_id' => 'wamid.created'])
+            ->push(['status' => 'accepted', 'provider_message_id' => 'wamid.rescheduled'])
+            ->push(['status' => 'accepted', 'provider_message_id' => 'wamid.cancelled'])]);
+
+        $worker = app(SendWhatsAppDelivery::class);
+        $worker->handle($cancelled->id);
+        $worker->handle($moved->id);
+        $this->assertSame(0, $moved->refresh()->attempt_count);
+        $this->assertSame(0, $cancelled->refresh()->attempt_count);
+        $worker->handle($created->id);
+        $worker->handle($cancelled->id);
+        $worker->handle($moved->id);
+        $worker->handle($cancelled->id);
+        $worker->handle($created->id);
+
+        Http::assertSentCount(3);
+        $expected = [
+            [$created, 'professional_appointment_created', ['Ana María García López', 'Consulta', '22/03/2027', '11:00–12:00']],
+            [$moved, 'professional_appointment_rescheduled', ['Ana María García López', 'Consulta', '22/03/2027', '11:00–12:00', '29/03/2027', '00:30–01:30']],
+            [$cancelled, 'professional_appointment_cancelled', ['Ana María García López', 'Consulta', '29/03/2027', '00:30–01:30']],
+        ];
+        foreach (Http::recorded() as $index => [$request]) {
+            /** @var Request $request */
+            [$delivery, $template, $parameters] = $expected[$index];
+            $delivery->refresh();
+            $this->assertSame([
+                'delivery_id' => (string) $delivery->id,
+                'attempt_id' => $delivery->attempt_id,
+                'phone_number_id' => '100',
+                'message_type' => 'template',
+                'recipient_phone' => '12025550180',
+                'template_name' => $template,
+                'template_language' => 'es',
+                'template_parameters' => $parameters,
+            ], $request->data());
+            $this->assertTrue($request->hasHeader('Authorization', 'Bearer test-only'));
+            $this->assertSame(WhatsAppDeliveryState::Accepted, $delivery->state);
+            $this->assertNotNull($delivery->accepted_at);
+            $this->assertNull($delivery->delivered_at);
+        }
+    }
+
+    public function test_reassignment_and_return_preserve_order_per_professional_independently_of_other_appointments(): void
+    {
+        [$business, $customer, $service, $previous] = $this->schedule();
+        $replacement = $this->professional($business, $service, self::SecondPhone);
+        Queue::fake([SendWhatsAppMessage::class]);
+        $appointment = $this->create($business, $customer, $service, $previous);
+        $this->reschedule($business, $appointment, self::OriginalStart, $replacement);
+        $this->reschedule($business, $appointment, self::OriginalStart, $previous);
+        [$first, $unassigned, $reassignedBack] = WhatsAppMessageDelivery::query()
+            ->where('professional_id', $previous->id)->orderBy('appointment_audit_id')->get()->all();
+        [$assignedReplacement, $unassignedReplacement] = WhatsAppMessageDelivery::query()
+            ->where('professional_id', $replacement->id)->orderBy('appointment_audit_id')->get()->all();
+        $otherAppointment = Appointment::factory()->for($customer)->for($service)->for($previous)->create([
+            'starts_at' => '2027-03-22 14:00 UTC', 'ends_at' => '2027-03-22 15:00 UTC',
+        ]);
+        $this->assertInstanceOf(Appointment::class, $this->reschedule($business, $otherAppointment, self::MovedStart));
+        $independent = WhatsAppMessageDelivery::query()
+            ->whereRelation('appointmentAudit', 'appointment_id', $otherAppointment->id)->sole();
+        $webhook = 'https://n8n.example.test/send';
+        config([
+            'whatsapp.outbound_url' => $webhook,
+            'whatsapp.outbound_token' => 'test-only',
+            'whatsapp.professional_notifications.enabled' => true,
+        ]);
+        Http::preventStrayRequests();
+        Http::fake([$webhook => fn (Request $request) => Http::response([
+            'status' => 'accepted', 'provider_message_id' => 'wamid.'.$request['delivery_id'],
+        ])]);
+
+        $worker = app(SendWhatsAppDelivery::class);
+        foreach ([$reassignedBack, $unassigned, $assignedReplacement, $unassignedReplacement, $independent, $first, $reassignedBack, $unassigned, $reassignedBack] as $delivery) {
+            $worker->handle($delivery->id);
+        }
+
+        $sent = Http::recorded();
+        $this->assertSame(
+            [$assignedReplacement->id, $unassignedReplacement->id, $independent->id, $first->id, $unassigned->id, $reassignedBack->id],
+            $sent->map(fn (array $exchange): int => (int) $exchange[0]['delivery_id'])->all(),
+        );
+        $unassignment = $sent[4][0];
+        $this->assertSame(
+            ['professional_appointment_unassigned', 'es', ['Ana María García López', 'Consulta', '22/03/2027', '11:00–12:00']],
+            [$unassignment['template_name'], $unassignment['template_language'], $unassignment['template_parameters']],
+        );
     }
 
     #[TestWith([self::OriginalStart, '22/03/2027', '11:00–12:00'])]
@@ -272,7 +381,7 @@ class ProfessionalNotificationTest extends TestCase
         Queue::assertNotPushed(SendWhatsAppMessage::class);
     }
 
-    public function test_reactive_worker_and_reconciler_leave_professional_deliveries_untouched(): void
+    public function test_worker_and_reconciler_leave_professional_deliveries_untouched_by_default(): void
     {
         [$business, $customer, $service, $professional] = $this->schedule();
         Queue::fake([SendWhatsAppMessage::class]);

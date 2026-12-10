@@ -33,17 +33,29 @@ final class N8nWhatsAppTransport
     public function send(WhatsAppMessageDelivery $delivery): array
     {
         $uncertain = ['state' => WhatsAppDeliveryState::Uncertain];
-        $inbound = $delivery->inboundEvent;
         $payload = [
             'delivery_id' => (string) $delivery->id,
             'attempt_id' => $delivery->attempt_id,
-            'phone_number_id' => $inbound->phone_number_id,
-            'recipient_id' => $inbound->sender_id,
-            'message_type' => 'text',
-            'content' => $delivery->content,
+            'phone_number_id' => $delivery->senderPhoneNumberId(),
         ];
-        if ($inbound->sender_phone !== null) {
-            $payload['recipient_phone'] = $inbound->sender_phone;
+        if ($delivery->source === WhatsAppMessageDelivery::ProfessionalSource) {
+            $payload += [
+                'message_type' => 'template',
+                'recipient_phone' => substr($delivery->recipient_phone, 1),
+                'template_name' => $delivery->template_name,
+                'template_language' => $delivery->template_language,
+                'template_parameters' => $delivery->template_parameters,
+            ];
+        } else {
+            $inbound = $delivery->inboundEvent;
+            $payload += [
+                'recipient_id' => $inbound->sender_id,
+                'message_type' => 'text',
+                'content' => $delivery->content,
+            ];
+            if ($inbound->sender_phone !== null) {
+                $payload['recipient_phone'] = $inbound->sender_phone;
+            }
         }
 
         try {

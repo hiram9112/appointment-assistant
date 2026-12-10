@@ -45,7 +45,9 @@ final class WhatsAppDeliveryLifecycle
         $inbound = $candidate->inboundEvent;
 
         return DB::transaction(function () use ($candidate, $inbound, $update): mixed {
-            $this->participantLock->acquire($inbound->business_id, 'whatsapp', $inbound->sender_id);
+            if ($inbound !== null) {
+                $this->participantLock->acquire($inbound->business_id, 'whatsapp', $inbound->sender_id);
+            }
             $delivery = WhatsAppMessageDelivery::query()->lockForUpdate()->findOrFail($candidate->id);
             $result = $update($delivery);
 
@@ -53,10 +55,12 @@ final class WhatsAppDeliveryLifecycle
                 throw new LogicException('The WhatsApp delivery update could not be persisted.');
             }
 
-            if ($delivery->wasChanged('terminal_at') && $delivery->terminal_handled_at === null) {
-                DB::afterCommit(fn () => $this->interrupt->handle($delivery));
-            } elseif ($delivery->wasChanged('accepted_at') && $delivery->terminal_at === null) {
-                $this->eligibility->releaseAfterCommit($inbound->business_id, $inbound->sender_id);
+            if ($inbound !== null) {
+                if ($delivery->wasChanged('terminal_at') && $delivery->terminal_handled_at === null) {
+                    DB::afterCommit(fn () => $this->interrupt->handle($delivery));
+                } elseif ($delivery->wasChanged('accepted_at') && $delivery->terminal_at === null) {
+                    $this->eligibility->releaseAfterCommit($inbound->business_id, $inbound->sender_id);
+                }
             }
 
             return $result;
@@ -105,7 +109,7 @@ final class WhatsAppDeliveryLifecycle
     public function markTerminal(WhatsAppMessageDelivery $delivery, string $reason, CarbonInterface $now): void
     {
         $delivery->next_attempt_at = null;
-        if ($delivery->terminal_at === null) {
+        if ($delivery->source === WhatsAppMessageDelivery::ReactiveSource && $delivery->terminal_at === null) {
             $delivery->terminal_blocks_successors = $delivery->accepted_at === null;
         }
         $delivery->terminal_at ??= $now;

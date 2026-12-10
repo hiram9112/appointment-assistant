@@ -62,7 +62,7 @@ final class SendWhatsAppDelivery
     private function canSend(WhatsAppMessageDelivery $claim): bool
     {
         return $this->lifecycle->updateUnderLock($claim, function (WhatsAppMessageDelivery $delivery) use ($claim): bool {
-            WhatsAppChannelSuspension::lockForWork($delivery->inboundEvent->phone_number_id);
+            WhatsAppChannelSuspension::lockForWork($delivery->senderPhoneNumberId());
 
             return $this->eligibility->eligibleDeliveries(WhatsAppMessageDelivery::query()->whereKey($delivery->id))->exists()
                 && $this->ownsClaim($delivery, $claim, now());
@@ -79,14 +79,14 @@ final class SendWhatsAppDelivery
     {
         $maxAttempts = $this->lifecycle->maxAttempts();
         $candidate = WhatsAppMessageDelivery::query()->with('inboundEvent')
-            ->reactive()->readyToSend(now(), $maxAttempts)->find($deliveryId);
+            ->readyToSend(now(), $maxAttempts)->find($deliveryId);
         if ($candidate === null) {
             return null;
         }
 
         return $this->lifecycle->updateUnderLock($candidate, function (WhatsAppMessageDelivery $delivery) use ($maxAttempts): ?WhatsAppMessageDelivery {
             $now = now();
-            WhatsAppChannelSuspension::lockForWork($delivery->inboundEvent->phone_number_id);
+            WhatsAppChannelSuspension::lockForWork($delivery->senderPhoneNumberId());
             if (! $this->eligibility->eligibleDeliveries(WhatsAppMessageDelivery::query()
                 ->whereKey($delivery->id)->readyToSend($now, $maxAttempts))->exists()) {
                 return null;

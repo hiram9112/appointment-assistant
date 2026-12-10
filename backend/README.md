@@ -264,9 +264,9 @@ procedure](../integrations/n8n/README.md#replay-a-failed-inbound-execution).
 Outage recovery for outbound sends uses the PostgreSQL state and scheduled
 reconciliation; never replay an outbound execution from n8n.
 
-Correlated Meta errors `190`, `131031`, and `133010` suspend work for the
-corresponding phone-number ID. Inspect the active suspensions and their
-triggering deliveries:
+Correlated Meta errors `190`, `131031`, and `133010` on Customer replies
+suspend work for the corresponding phone-number ID. Inspect the active
+suspensions and their triggering deliveries:
 
 ```sql
 SELECT phone_number_id, delivery_id, provider_error_code, suspended_at
@@ -286,6 +286,38 @@ php artisan whatsapp:resume '<phone_number_id>' --no-interaction
 The next scheduler ticks recover eligible work for that phone number. Work
 already closed by an interruption is not replayed; a new inbound message can
 start a fresh Conversation.
+
+### Inspect Professional WhatsApp notifications
+
+Keep `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false` until the Developer
+deploys the template-capable n8n workflow, verifies the approved templates,
+and configures authorized recipients. While disabled, Laravel still records
+notification obligations but does not authorize sends.
+
+Use the Appointment ID to inspect its notification history in PostgreSQL:
+
+```sql
+SELECT d.id AS delivery_id, a.id AS audit_id, a.action, d.professional_id,
+       d.phone_number_id, d.template_name, d.template_language, d.state,
+       d.attempt_count, d.attempt_id, d.provider_message_id, d.claimed_until,
+       d.next_attempt_at, d.uncertain_until, d.accepted_at, d.delivered_at,
+       d.provider_error_code, d.terminal_reason, d.terminal_at
+FROM whatsapp_message_deliveries AS d
+JOIN appointment_audits AS a ON a.id = d.appointment_audit_id
+WHERE d.source = 'professional' AND a.appointment_id = 123
+ORDER BY a.id, d.professional_id;
+```
+
+`accepted_at` records provider acceptance; `delivered_at` records confirmed
+delivery evidence. Pending rows can be waiting on an earlier unresolved
+row for the same Appointment and Professional, or on an existing sender
+suspension. The existing reconciler picks up eligible successors and retries.
+Terminal records are not replayed by correcting configuration, and later
+provider evidence may update the outcome while preserving the terminal reason.
+`terminal_handled_at` is for Customer Conversation interruption and does not
+apply here. For authorized investigations, the exact outbound destination and
+body parameters are stored in `recipient_phone` and `template_parameters`;
+those fields contain personal information.
 
 ## Tests
 
