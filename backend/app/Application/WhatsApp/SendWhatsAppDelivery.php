@@ -79,7 +79,7 @@ final class SendWhatsAppDelivery
     {
         $maxAttempts = $this->lifecycle->maxAttempts();
         $candidate = WhatsAppMessageDelivery::query()->with('inboundEvent')
-            ->readyToSend(now(), $maxAttempts)->find($deliveryId);
+            ->reactive()->readyToSend(now(), $maxAttempts)->find($deliveryId);
         if ($candidate === null) {
             return null;
         }

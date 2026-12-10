@@ -13,7 +13,11 @@ use Illuminate\Support\Facades\DB;
 
 final class CreateAppointment
 {
-    public function __construct(private CalculateAvailability $availability, private AppendAppointmentAudit $audit) {}
+    public function __construct(
+        private CalculateAvailability $availability,
+        private AppendAppointmentAudit $audit,
+        private RecordProfessionalNotifications $notifications,
+    ) {}
 
     /** Actor and source must come from a trusted application caller. */
     public function handle(Business $business, int $customerId, int $serviceId, ?int $professionalId, DateTimeImmutable $startsAt, string $actorType, string $actorId, string $source): Appointment|CreateAppointmentOutcome
@@ -54,7 +58,8 @@ final class CreateAppointment
                 ]);
                 $insertingAppointment = false;
 
-                $this->audit->created($appointment, $actorType, $actorId, $source);
+                $audit = $this->audit->created($appointment, $actorType, $actorId, $source);
+                $this->notifications->handle($business, $audit);
 
                 return $appointment;
             }, attempts: 3);

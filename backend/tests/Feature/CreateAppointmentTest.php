@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Application\Appointment\AppendAppointmentAudit;
 use App\Application\Appointment\CreateAppointment;
 use App\Application\Appointment\CreateAppointmentOutcome;
+use App\Application\Appointment\RecordProfessionalNotifications;
 use App\Application\Availability\AppointmentOccupancy;
 use App\Application\Availability\CalculateAvailability;
 use App\Application\Availability\GetAppointmentAvailability;
@@ -266,7 +267,7 @@ class CreateAppointmentTest extends TestCase
             $occupancy = new class(function () use ($business, $customer, $service, $professional, &$competitorResult): void {
                 DB::setDefaultConnection('booking_competitor');
                 try {
-                    $action = new CreateAppointment(new CalculateAvailability(new PostgresAppointmentOccupancy), new AppendAppointmentAudit);
+                    $action = new CreateAppointment(new CalculateAvailability(new PostgresAppointmentOccupancy), new AppendAppointmentAudit, new RecordProfessionalNotifications);
                     $competitorResult = $action->handle($business, $customer->id, $service->id, $professional->id, new DateTimeImmutable('2026-11-09 10:00 UTC'), 'system', 'competitor', 'internal');
                 } finally {
                     DB::setDefaultConnection('booking_retry');
@@ -287,7 +288,7 @@ class CreateAppointmentTest extends TestCase
                     return (new PostgresAppointmentOccupancy)->forProfessional($professional, $period);
                 }
             };
-            $action = new CreateAppointment(new CalculateAvailability($occupancy), new AppendAppointmentAudit);
+            $action = new CreateAppointment(new CalculateAvailability($occupancy), new AppendAppointmentAudit, new RecordProfessionalNotifications);
 
             $result = $action->handle($business, $customer->id, $service->id, $professional->id, new DateTimeImmutable('2026-11-09 10:00 UTC'), 'system', 'scheduler', 'internal');
 
@@ -361,7 +362,7 @@ class CreateAppointmentTest extends TestCase
                     return (new PostgresAppointmentOccupancy)->forProfessional($professional, $period);
                 }
             };
-            $action = new CreateAppointment(new CalculateAvailability($occupancy), new AppendAppointmentAudit);
+            $action = new CreateAppointment(new CalculateAvailability($occupancy), new AppendAppointmentAudit, new RecordProfessionalNotifications);
             try {
                 $action->handle($business, $customer->id, $service->id, $professional->id, new DateTimeImmutable('2026-11-09 10:00 UTC'), 'system', 'scheduler', 'internal');
                 $this->fail('Expected unrelated exclusion failure.');
@@ -422,7 +423,11 @@ class CreateAppointmentTest extends TestCase
                 }
             };
             try {
-                $action = new App\Application\Appointment\CreateAppointment(new App\Application\Availability\CalculateAvailability($occupancy), new App\Application\Appointment\AppendAppointmentAudit);
+                $action = new App\Application\Appointment\CreateAppointment(
+                    new App\Application\Availability\CalculateAvailability($occupancy),
+                    new App\Application\Appointment\AppendAppointmentAudit,
+                    new App\Application\Appointment\RecordProfessionalNotifications,
+                );
                 $result = $action->handle(App\Models\Business::findOrFail($argv[1]), (int) $argv[2], (int) $argv[3], (int) $argv[4], new DateTimeImmutable('2026-11-09 10:00 UTC'), 'system', 'race', 'test');
                 fwrite(STDOUT, ($result instanceof App\Models\Appointment ? 'created' : $result->name)."\n");
             } catch (Throwable $e) {
@@ -473,6 +478,7 @@ class CreateAppointmentTest extends TestCase
             }
             $db = DB::connection('booking_race');
             $appointmentIds = $db->table('appointments')->where('professional_id', $professional->id)->pluck('id');
+            $db->table('whatsapp_message_deliveries')->where('professional_id', $professional->id)->delete();
             $db->table('appointment_audits')->whereIn('appointment_id', $appointmentIds)->delete();
             $db->table('appointments')->whereIn('id', $appointmentIds)->delete();
             $db->table('professional_service')->where('professional_id', $professional->id)->delete();
@@ -515,6 +521,7 @@ class CreateAppointmentTest extends TestCase
             AppointmentAudit::flushEventListeners();
             $db = DB::connection('booking_retry');
             $ids = $db->table('appointments')->where('professional_id', $professional->id)->pluck('id');
+            $db->table('whatsapp_message_deliveries')->where('professional_id', $professional->id)->delete();
             $db->table('appointment_audits')->whereIn('appointment_id', $ids)->delete();
             $db->table('appointments')->whereIn('id', $ids)->delete();
             $db->table('professional_service')->where('professional_id', $professional->id)->delete();

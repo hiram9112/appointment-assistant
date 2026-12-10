@@ -8,7 +8,6 @@ use App\Models\Conversation;
 use App\Models\ConversationMessage;
 use App\Models\WhatsAppInboundEvent;
 use App\Models\WhatsAppMessageDelivery;
-use Illuminate\Support\Facades\DB;
 use LogicException;
 
 final class RecordWhatsAppDelivery
@@ -51,7 +50,6 @@ final class RecordWhatsAppDelivery
             throw new LogicException('The WhatsApp delivery could not be persisted.');
         }
 
-        $deliveryId = $delivery->id;
-        DB::afterCommit(static fn () => WhatsAppDeliveryReady::dispatch($deliveryId));
+        WhatsAppDeliveryReady::afterCommit($delivery->id);
     }
 }

@@ -11,11 +11,19 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class WhatsAppMessageDelivery extends Model
 {
+    public const ReactiveSource = 'reactive';
+
+    public const ProfessionalSource = 'professional';
+
     protected $table = 'whatsapp_message_deliveries';
 
-    protected $attributes = ['state' => 'pending', 'attempt_count' => 0];
+    protected $attributes = ['source' => self::ReactiveSource, 'state' => 'pending', 'attempt_count' => 0];
 
-    protected $fillable = ['inbound_event_id', 'ai_turn_id', 'assistant_message_id', 'content'];
+    protected $fillable = [
+        'source', 'inbound_event_id', 'ai_turn_id', 'assistant_message_id', 'content',
+        'appointment_audit_id', 'professional_id', 'phone_number_id', 'recipient_phone',
+        'template_name', 'template_language', 'template_parameters',
+    ];
 
     protected function casts(): array
     {
@@ -30,7 +38,14 @@ class WhatsAppMessageDelivery extends Model
             'terminal_at' => 'immutable_datetime',
             'terminal_handled_at' => 'immutable_datetime',
             'terminal_blocks_successors' => 'boolean',
+            'template_parameters' => 'array',
         ];
+    }
+
+    #[Scope]
+    protected function reactive(Builder $query): void
+    {
+        $query->where('source', self::ReactiveSource);
     }
 
     #[Scope]
@@ -45,5 +60,15 @@ class WhatsAppMessageDelivery extends Model
     public function inboundEvent(): BelongsTo
     {
         return $this->belongsTo(WhatsAppInboundEvent::class);
+    }
+
+    public function appointmentAudit(): BelongsTo
+    {
+        return $this->belongsTo(AppointmentAudit::class);
+    }
+
+    public function professional(): BelongsTo
+    {
+        return $this->belongsTo(Professional::class);
     }
 }

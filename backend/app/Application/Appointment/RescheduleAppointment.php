@@ -13,7 +13,11 @@ use Illuminate\Support\Facades\DB;
 
 final class RescheduleAppointment
 {
-    public function __construct(private CalculateAvailability $availability, private AppendAppointmentAudit $audit) {}
+    public function __construct(
+        private CalculateAvailability $availability,
+        private AppendAppointmentAudit $audit,
+        private RecordProfessionalNotifications $notifications,
+    ) {}
 
     /** Customer identity, actor and source must come from a trusted application caller. */
     public function handle(Business $business, ?int $customerId, ?int $appointmentId, DateTimeImmutable $startsAt, ?int $professionalId, string $actorType, string $actorId, string $source): Appointment|RescheduleAppointmentOutcome
@@ -76,7 +80,8 @@ final class RescheduleAppointment
                 $appointment->save();
                 $updatingAppointment = false;
                 $appointment->refresh();
-                $this->audit->handle($appointment, 'rescheduled', $actorType, $actorId, $source, $before, $this->snapshot($appointment), $lateNotice, $operationTime);
+                $audit = $this->audit->handle($appointment, 'rescheduled', $actorType, $actorId, $source, $before, $this->snapshot($appointment), $lateNotice, $operationTime);
+                $this->notifications->handle($business, $audit);
 
                 return $appointment;
             }, attempts: 3);

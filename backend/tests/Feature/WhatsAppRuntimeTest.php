@@ -129,7 +129,11 @@ class WhatsAppRuntimeTest extends TestCase
             $this->assertSame($storedResult, $proposal->refresh()->result);
             $this->assertDatabaseCount('appointment_audits', 1);
             $this->assertDatabaseCount('ai_turns', 3);
-            $this->assertDatabaseCount('whatsapp_message_deliveries', 2);
+            $this->assertSame(2, WhatsAppMessageDelivery::query()->reactive()->count());
+            $this->assertDatabaseHas('whatsapp_message_deliveries', [
+                'source' => 'professional', 'appointment_audit_id' => $appointment->audits()->sole()->id,
+                'terminal_reason' => 'missing_recipient', 'attempt_count' => 0,
+            ]);
             $this->assertDatabaseCount('failed_jobs', 0);
             ConversationAgent::assertPromptedTimes(2);
             Http::assertSentCount(3);

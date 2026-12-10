@@ -21,7 +21,7 @@ final class ReconcileWhatsAppDeliveries
     public function __invoke(): void
     {
         $batchSize = (int) config('whatsapp.delivery.reconciliation_batch_size');
-        $unhandled = WhatsAppMessageDelivery::query()->with('inboundEvent')
+        $unhandled = WhatsAppMessageDelivery::query()->reactive()->with('inboundEvent')
             ->whereNotNull('terminal_at')->whereNull('terminal_handled_at')
             ->orderBy('id')->limit($batchSize)->get();
         foreach ($unhandled as $delivery) {
@@ -37,7 +37,7 @@ final class ReconcileWhatsAppDeliveries
     private function expireDueStates(int $batchSize, CarbonInterface $now): void
     {
         $maxAttempts = $this->lifecycle->maxAttempts();
-        $expired = WhatsAppMessageDelivery::query()->with('inboundEvent')->whereNull('terminal_at')
+        $expired = WhatsAppMessageDelivery::query()->reactive()->with('inboundEvent')->whereNull('terminal_at')
             ->where(fn (Builder $states) => $states
                 ->where(fn (Builder $sending) => $sending->where('state', WhatsAppDeliveryState::Sending)
                     ->where('claimed_until', '<=', $now))

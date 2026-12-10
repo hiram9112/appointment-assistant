@@ -10,7 +10,10 @@ use Illuminate\Support\Facades\DB;
 
 final class CancelAppointment
 {
-    public function __construct(private AppendAppointmentAudit $audit) {}
+    public function __construct(
+        private AppendAppointmentAudit $audit,
+        private RecordProfessionalNotifications $notifications,
+    ) {}
 
     /** Customer identity, actor and source must come from a trusted application caller. */
     public function handle(Business $business, ?int $customerId, ?int $appointmentId, string $actorType, string $actorId, string $source): Appointment|CancelAppointmentOutcome
@@ -40,7 +43,8 @@ final class CancelAppointment
             $appointment->status = 'cancelled';
             $appointment->save();
             $appointment->refresh();
-            $this->audit->handle($appointment, 'cancelled', $actorType, $actorId, $source, $before, $this->snapshot($appointment), $lateNotice, $operationTime);
+            $audit = $this->audit->handle($appointment, 'cancelled', $actorType, $actorId, $source, $before, $this->snapshot($appointment), $lateNotice, $operationTime);
+            $this->notifications->handle($business, $audit);
 
             return $appointment;
         }, attempts: 3);

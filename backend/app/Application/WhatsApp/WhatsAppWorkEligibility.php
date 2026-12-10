@@ -41,7 +41,7 @@ final class WhatsAppWorkEligibility
 
     public function eligibleDeliveries(EloquentBuilder $query): EloquentBuilder
     {
-        return $query->whereHas('inboundEvent', fn (EloquentBuilder $inbound) => $this->withoutDeliveryBarrier(
+        return $query->reactive()->whereHas('inboundEvent', fn (EloquentBuilder $inbound) => $this->withoutDeliveryBarrier(
             $inbound, 'whatsapp_inbound_events.business_id', 'whatsapp_inbound_events.sender_id',
             'whatsapp_inbound_events.id', 'whatsapp_inbound_events.phone_number_id',
         )->whereNotExists(fn (Builder $turns) => $turns->from('ai_turns')

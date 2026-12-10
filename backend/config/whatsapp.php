@@ -2,6 +2,8 @@
 
 $configuredMap = env('WHATSAPP_BUSINESS_PHONE_NUMBER_MAP', '{}');
 $phoneNumberMap = is_string($configuredMap) ? json_decode($configuredMap) : null;
+$configuredNotificationSenders = env('WHATSAPP_PROFESSIONAL_NOTIFICATION_SENDERS', '{}');
+$notificationSenders = is_string($configuredNotificationSenders) ? json_decode($configuredNotificationSenders) : null;
 
 $positiveInteger = static fn (mixed $value): int|false => is_int($value) || is_string($value)
     ? filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]])
@@ -14,6 +16,9 @@ return [
     'outbound_token' => env('LARAVEL_TO_N8N_TOKEN'),
     'outbound_url' => env('N8N_WHATSAPP_SEND_URL'),
     'business_phone_number_map' => is_object($phoneNumberMap) ? (array) $phoneNumberMap : [],
+    'professional_notifications' => [
+        'senders' => is_object($notificationSenders) ? (array) $notificationSenders : null,
+    ],
     'delivery' => [
         'max_attempts' => $positiveInteger(env('WHATSAPP_DELIVERY_MAX_ATTEMPTS')) ?: 3,
         'retry_delays_seconds' => $retryDelays !== [] && ! in_array(false, $retryDelays, true) ? $retryDelays : [30, 120],

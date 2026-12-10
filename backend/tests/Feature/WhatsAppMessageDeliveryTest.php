@@ -253,7 +253,11 @@ class WhatsAppMessageDeliveryTest extends TestCase
         $this->assertSame('cancelled', $appointment->refresh()->status);
         $this->assertSame('cancelled', $committedResult['outcome']);
         $this->assertDatabaseCount('appointment_audits', 1);
-        $this->assertDatabaseCount('whatsapp_message_deliveries', 1);
+        $this->assertSame(1, WhatsAppMessageDelivery::query()->reactive()->count());
+        $this->assertDatabaseHas('whatsapp_message_deliveries', [
+            'source' => 'professional', 'appointment_audit_id' => $appointment->audits()->sole()->id,
+            'terminal_reason' => 'missing_recipient', 'attempt_count' => 0,
+        ]);
 
         ConversationAgent::fake()->preventStrayPrompts();
         Event::fake([WhatsAppDeliveryReady::class]);
@@ -377,7 +381,7 @@ class WhatsAppMessageDeliveryTest extends TestCase
     {
         $failInsert = true;
         WhatsAppMessageDelivery::creating(function (WhatsAppMessageDelivery $delivery) use (&$failInsert): void {
-            if ($failInsert) {
+            if ($failInsert && $delivery->source === WhatsAppMessageDelivery::ReactiveSource) {
                 $delivery->content = null;
             }
         });
@@ -385,7 +389,8 @@ class WhatsAppMessageDeliveryTest extends TestCase
             $operation();
             $this->fail('Delivery insertion should have failed.');
         } catch (QueryException $exception) {
-            $this->assertSame('23502', $exception->errorInfo[0]);
+            $this->assertSame('23514', $exception->errorInfo[0]);
+            $this->assertStringContainsString('whatsapp_delivery_source_valid', $exception->getMessage());
         } finally {
             $failInsert = false;
         }
