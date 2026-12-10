@@ -10,6 +10,21 @@ const senderPhone = '0012025550100';
 const attempt = '00000000-0000-4000-8000-000000000001';
 const content = '  Hola 👋\n';
 const providerId = 'wamid.synthetic-outbound';
+const templatePhone = '12025550102';
+const customerAndService = ['Ana García', 'Consulta inicial'];
+const previousSlot = ['08/12/2026', '09:00–09:30'];
+const newSlot = ['09/12/2026', '14:00–14:30'];
+const templateRequest = {
+  delivery_id: '2',
+  attempt_id: attempt,
+  phone_number_id: phone,
+  message_type: 'template',
+  recipient_phone: templatePhone,
+  template_name: 'professional_appointment_created',
+  template_language: 'es',
+  template_parameters: [...customerAndService, ...newSlot],
+};
+const invalidRequest = { valid: false, httpStatus: 400, response: { status: 'invalid_request' } };
 
 function node(workflow, name) {
   const found = workflow.nodes.find((entry) => entry.name === name);
@@ -40,6 +55,12 @@ function checkForward(event, response) {
 
 function jsonResponse(statusCode, body) {
   return { statusCode, body: JSON.stringify(body) };
+}
+
+function validate(body, contentType = 'application/json; charset=utf-8') {
+  return runCode(outbound, 'Validate send request', {
+    $json: { body, headers: { 'content-type': contentType } },
+  }).json;
 }
 
 test('exports are inactive, fully connected, and have no credentials or pinned data', () => {
@@ -159,12 +180,14 @@ test('forwarding credentials and replay are isolated from the outbound send', ()
   assert.equal(providerCalls.length, 1);
   const [send] = providerCalls;
   assert.equal(send.retryOnFail, false);
+  assert.equal(send.parameters.genericAuthType, 'httpHeaderAuth');
+  assert.equal(send.parameters.jsonBody, '={{ JSON.stringify($json.graphBody) }}');
   assert.equal(send.parameters.options.redirect.redirect.followRedirects, false);
   assert.equal(send.parameters.options.response.response.outputPropertyName, 'body');
   assert.equal(send.parameters.options.pagination, undefined);
   assert.match(send.parameters.url, /https:\/\/graph\.facebook\.com\/v27\.0\//);
-  assert.deepEqual(outbound.connections['Valid send request?'].main.map(([edge]) => edge.node), [
-    'Send once to Meta', 'Respond to Laravel',
+  assert.deepEqual(outbound.connections['Valid send request?'].main.map((edges) => edges.map(({ node }) => node)), [
+    ['Send once to Meta'], ['Respond to Laravel'],
   ]);
   assert.deepEqual(outbound.connections['Send once to Meta'].main[0].map((edge) => edge.node), [
     'Normalize provider outcome',
@@ -179,9 +202,6 @@ test('validates outbound JSON and sends either the phone or the BSUID with the s
   const request = {
     delivery_id: '1', attempt_id: attempt, phone_number_id: phone, recipient_id: sender, message_type: 'text', content,
   };
-  const validate = (body, contentType = 'application/json; charset=utf-8') => runCode(outbound, 'Validate send request', {
-    $json: { body, headers: { 'content-type': contentType } },
-  }).json;
   const graphMessage = {
     messaging_product: 'whatsapp',
     recipient_type: 'individual',
@@ -196,7 +216,6 @@ test('validates outbound JSON and sends either the phone or the BSUID with the s
     valid: true, phoneNumberId: phone, graphBody: { ...graphMessage, to: senderPhone },
   });
   assert.equal(validate({ ...request, content: '👋'.repeat(4096) }).valid, true);
-  const invalid = { valid: false, httpStatus: 400, response: { status: 'invalid_request' } };
   for (const body of [
     null, [], {}, { ...request, delivery_id: 1 }, { ...request, attempt_id: 'invalid' },
     { ...request, phone_number_id: '../messages' }, { ...request, recipient_id: ' ' },
@@ -205,9 +224,100 @@ test('validates outbound JSON and sends either the phone or the BSUID with the s
     { ...request, message_type: 'image' }, { ...request, content: 'bad\0text' },
     { ...request, content: '👋'.repeat(4097) },
   ]) {
-    assert.deepEqual(validate(body), invalid);
+    assert.deepEqual(validate(body), invalidRequest);
   }
-  assert.deepEqual(validate(request, 'text/plain'), invalid);
+  assert.deepEqual(validate(request, 'text/plain'), invalidRequest);
+});
+
+test('maps each Professional template to a phone-addressed Graph message with positional text parameters', () => {
+  const templates = {
+    professional_appointment_created: [...customerAndService, ...newSlot],
+    professional_appointment_rescheduled: [...customerAndService, ...previousSlot, ...newSlot],
+    professional_appointment_cancelled: [...customerAndService, ...newSlot],
+    professional_appointment_unassigned: [...customerAndService, ...previousSlot],
+  };
+  for (const [template_name, template_parameters] of Object.entries(templates)) {
+    assert.deepEqual(validate({ ...templateRequest, template_name, template_parameters }), {
+      valid: true,
+      phoneNumberId: phone,
+      graphBody: {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: templatePhone,
+        type: 'template',
+        template: {
+          name: template_name,
+          language: { code: 'es' },
+          components: [{
+            type: 'body',
+            parameters: template_parameters.map((text) => ({ type: 'text', text })),
+          }],
+        },
+        biz_opaque_callback_data: attempt,
+      },
+    }, template_name);
+  }
+  const localized = validate({ ...templateRequest, template_language: 'es_MX', recipient_id: sender });
+  assert.deepEqual(localized.graphBody.template.language, { code: 'es_MX' });
+  assert.equal(localized.graphBody.to, templatePhone);
+  assert.equal(localized.graphBody.recipient, undefined);
+});
+
+test('rejects invalid Professional template requests before producing a Graph message', () => {
+  const invalidFields = {
+    delivery_id: [undefined, 1, ' '],
+    attempt_id: [undefined, 'not-a-uuid'],
+    phone_number_id: [undefined, '../messages'],
+    message_type: [undefined, 'image', 'Template'],
+    recipient_phone: [undefined, null, 12025550102, '', '1', '02025550102', '+12025550102', '12025550102\n', '1'.repeat(16)],
+    template_name: [undefined, null, ' ', 'Professional_appointment_created', 'other_template', 'constructor'],
+    template_language: [undefined, null, '', 'en_US', 'es-mx', 'es_MX\n'],
+    template_parameters: [
+      undefined, null, 'Ana García', { 0: 'Ana García' }, [], [...customerAndService],
+      [...customerAndService, ...previousSlot, ...newSlot],
+      ...[null, 1, ' ', 'bad\0text', 'x'.repeat(1025), { type: 'text', text: 'Ana García' }].map(
+        (value) => [value, customerAndService[1], ...newSlot],
+      ),
+    ],
+  };
+  for (const [field, values] of Object.entries(invalidFields)) {
+    for (const value of values) {
+      assert.deepEqual(validate({ ...templateRequest, [field]: value }), invalidRequest, `${field}: ${JSON.stringify(value)}`);
+    }
+  }
+  assert.deepEqual(validate({ ...templateRequest, recipient_phone: undefined, recipient_id: sender }), invalidRequest);
+  assert.deepEqual(validate({ ...templateRequest, template_name: 'professional_appointment_rescheduled' }), invalidRequest);
+  assert.deepEqual(validate(templateRequest, 'text/plain'), invalidRequest);
+});
+
+test('forwards phone-only template status callbacks on the existing status route with the send attempt ID', () => {
+  const { graphBody } = validate(templateRequest);
+  const statuses = ['sent', 'delivered', 'read', 'failed'];
+  const events = normalize({
+    field: 'messages',
+    metadata: { phone_number_id: phone },
+    statuses: statuses.map((status) => ({
+      id: providerId,
+      status,
+      recipient_id: graphBody.to,
+      biz_opaque_callback_data: graphBody.biz_opaque_callback_data,
+      ...(status === 'failed' ? { errors: [{ code: 132001 }] } : {}),
+    })),
+  });
+  assert.deepEqual(events, statuses.map((status) => ({
+    route: 'status',
+    attempt: 1,
+    payload: {
+      phone_number_id: phone,
+      provider_message_id: providerId,
+      attempt_id: attempt,
+      status,
+      ...(status === 'failed' ? { provider_error_code: '132001' } : {}),
+    },
+  })));
+  for (const event of events) {
+    assert.equal(checkForward(event, { statusCode: 204 }).accepted, true);
+  }
 });
 
 test('only explicit and unambiguous Graph outcomes become accepted or rejected', () => {
@@ -217,16 +327,23 @@ test('only explicit and unambiguous Graph outcomes become accepted or rejected',
   assert.deepEqual(map(jsonResponse(200, accepted)), {
     httpStatus: 200, response: { status: 'accepted', provider_message_id: providerId },
   });
+  assert.deepEqual(map(jsonResponse(200, { messages: [{ id: providerId, message_status: 'accepted' }] })), {
+    httpStatus: 200, response: { status: 'accepted', provider_message_id: providerId },
+  });
   assert.deepEqual(map(jsonResponse(429, rejection)), {
     httpStatus: 200, response: { status: 'rejected', provider_error_code: '130429' },
   });
   assert.deepEqual(map(jsonResponse(400, { error: { code: 131030, type: 'OAuthException' } })), {
     httpStatus: 200, response: { status: 'rejected', provider_error_code: '131030' },
   });
+  assert.deepEqual(map(jsonResponse(404, { error: { code: 132001, type: 'OAuthException' } })), {
+    httpStatus: 200, response: { status: 'rejected', provider_error_code: '132001' },
+  });
   for (const response of [
     { error: 'timeout' }, { statusCode: 200, body: '<html>gateway</html>' },
     jsonResponse(200, {}), jsonResponse(200, { ...accepted, ...rejection }),
     jsonResponse(200, { messages: [{ id: '' }] }),
+    jsonResponse(200, { messages: [{ message_status: 'accepted' }] }),
     jsonResponse(200, { messages: [{ id: providerId }, { id: providerId }] }),
     jsonResponse(301, accepted), jsonResponse(400, { error: { code: 130429 } }),
     jsonResponse(408, rejection), jsonResponse(503, rejection),

@@ -30,11 +30,12 @@ Customer identity, Conversation processing, delivery state and retries.
   `messages[].from_user_id`. Laravel uses it for Conversation and Customer
   resolution. The optional phone from the originating message is transport
   metadata; see [outbound addressing and outcomes](#outbound-outcomes-and-incidents).
-- Send reactive free-form text only, within Meta's 24-hour customer-service
-  window. The outbound workflow enforces a 4,096-character text limit.
-  No templates or proactive sends are configured.
+- Reactive free-form text is sent within Meta's 24-hour customer-service
+  window. The outbound workflow enforces a 4,096-character text limit and
+  also supports approved templates for proactive Professional notifications.
 
 Provider references: [text messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/text-messages),
+[template messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/overview),
 [Business-scoped user IDs](https://developers.facebook.com/documentation/business-messaging/whatsapp/business-scoped-user-ids/),
 [status webhooks](https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/status/),
 and [access tokens](https://developers.facebook.com/documentation/business-messaging/whatsapp/access-tokens/).
@@ -51,12 +52,6 @@ credentials in n8n; the exports deliberately omit credential references:
 | Inbound → **Forward to Laravel** | Header Auth (`httpHeaderAuth`) | Name `Authorization`, value `Bearer <N8N_TO_LARAVEL_TOKEN>` |
 | Outbound → **Receive Laravel send** | Header Auth (`httpHeaderAuth`) | Name `Authorization`, value `Bearer <LARAVEL_TO_N8N_TOKEN>` |
 | Outbound → **Send once to Meta** | Header Auth (`httpHeaderAuth`) | Name `Authorization`, value `Bearer <Meta Graph access token>` |
-
-For the addressing update, apply the backend migration before deploying the
-new Laravel code. Activate the updated outbound workflow before deploying
-that code and restarting its workers: the previous outbound export ignores
-the new phone field. Activate the updated inbound workflow last. Keep the
-integration in controlled verification during the transition.
 
 Use independent randomly generated tokens for the two n8n/Laravel directions.
 Keep secrets in n8n Credentials and Laravel's environment; never place them
@@ -91,6 +86,37 @@ approved HTTPS origin. Keep the two fixed destinations:
 For a fresh setup, publish the outbound workflow once its credentials are
 bound. Publish the inbound workflow after the local runtime and HTTPS routing
 are ready. Confirm the App and WABA subscriptions before controlled verification.
+
+### Enable S14 Professional notifications
+
+**Developer:** Keep `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false`
+until the template-capable outbound workflow is deployed and the
+Professional routing and templates are verified.
+
+1. Replace the existing outbound workflow with the updated export, keeping
+   the production webhook path and rebinding the existing Laravel and Meta
+   credentials before publishing. The same webhook continues to serve
+   reactive text requests. Keep the existing inbound workflow for callbacks.
+2. Verify that all four [Professional templates](#professional-templates) are
+   approved and available to the configured sender, with the exact shared
+   Spanish language code sent by Laravel (currently `es`), static Spanish
+   content, and positional parameters in the documented order. Correct the
+   earlier English template submission or obtain an approved Spanish
+   variant. Confirm the exact code through Meta rather than assuming it from
+   the display label.
+3. Apply the reviewed backend migrations and verify the sender's Business
+   association in `WHATSAPP_BUSINESS_PHONE_NUMBER_MAP`. If a Business has
+   multiple senders, select one explicitly in
+   `WHATSAPP_PROFESSIONAL_NOTIFICATION_SENDERS` (JSON mapping Business IDs
+   to `phone_number_id` strings). Once the full delivery path is available,
+   configure only authorized Professional test recipients in international
+   E.164 format.
+4. Enable `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED`, reload Laravel
+   configuration, and restart its workers. Follow the
+   [S14 live smoke test](../../docs/plans/v1/slices/S14-professional-notifications.md#developer-live-smoke-test)
+   for provider acceptance, actual receipt, and callback correlation. Use
+   the [backend delivery inspection procedure](../../backend/README.md#inspect-professional-whatsapp-notifications)
+   to check the persisted evidence.
 
 ### Meta System User access token
 
@@ -203,9 +229,10 @@ Customer record. The Business `phone_number_id` is a separate field.
 The workflow processes `sent`, `delivered`, `read` and
 `failed` independently through the status endpoint. The payload carries
 `biz_opaque_callback_data` as `attempt_id` when present, and a bounded error
-code for a failure when available. Laravel uses callback receipt under its
-participant lock for delivery evidence; it does not backdate receipt using
-provider timestamps.
+code for a failure when available. The same route handles reactive and
+Professional template statuses without requiring a recipient BSUID. Laravel
+records delivery evidence when it receives the callback; it does not
+backdate receipt using provider timestamps.
 
 The workflow forwards items serially within a notification. It allows up to
 three attempts per item, with a two-second delay and a ten-second request
@@ -280,21 +307,50 @@ is durably stored.
 
 ## Outbound outcomes and incidents
 
-The production webhook requires Header Auth and the normalized JSON request
-from Laravel. `recipient_id` is the required BSUID. If Laravel includes
-`recipient_phone` (also a string of 1–15 ASCII digits), n8n sets only Meta's
-`to` field. Otherwise it sets only `recipient` to the BSUID. The address is
-selected before the call and does not change after a rejection, including
-`131030`. Invalid payloads return `400` before calling Meta. For a valid
-request, n8n sends one text message with the attempt UUID as
+The production webhook requires Header Auth and a JSON request from Laravel
+with `delivery_id` (string), `attempt_id` (UUID v4), `phone_number_id` (digits
+as a string), and `message_type` (`text` or `template`). Invalid payloads
+return `400 {"status":"invalid_request"}` before calling Meta. For either
+message type, n8n makes one send with the attempt UUID as
 `biz_opaque_callback_data`. That value correlates status webhooks to the
 attempt; it is not Meta-level idempotency.
+
+### Reactive text
+
+For `text`, Laravel sends `content` and a required `recipient_id` (the BSUID).
+If Laravel includes `recipient_phone` (a string of 1–15 ASCII digits), n8n
+sets only Meta's `to` field. Otherwise it sets only `recipient` to the BSUID.
+The address is selected before the call and does not change after a
+rejection, including `131030`.
 
 Phone-based delivery and callback correlation succeeded in controlled
 verification. BSUID-only sends returned `131030` both through n8n and directly
 against Meta; the cause remains unconfirmed. Deterministic tests cover the
 BSUID-only request shape. Successful live delivery using that address was
 not verified.
+
+### Professional templates
+
+For `template`, Laravel sends `recipient_phone` (E.164 digits without `+`),
+`template_name`, `template_language` (the Spanish provider code), and
+`template_parameters` (an ordered array of nonblank strings, up to 1,024
+characters each). `recipient_id` and `content` are not needed. n8n uses
+Meta's `to` field, passes the name and language unchanged, and maps the
+array to positional `text` parameters in a single `body` component.
+
+| `template_name` | Ordered `template_parameters` |
+| --- | --- |
+| `professional_appointment_created` | Customer name, Service name, date, time range |
+| `professional_appointment_rescheduled` | Customer name, Service name, previous date, previous time range, new date, new time range |
+| `professional_appointment_cancelled` | Customer name, Service name, date, time range |
+| `professional_appointment_unassigned` | Customer name, Service name, previous date, previous time range |
+
+Laravel supplies Business-local dates (`DD/MM/YYYY`) and time ranges
+(`HH:mm–HH:mm`). n8n validates the template name and parameter count and does
+not translate values or fall back to another language, address or message
+type.
+
+### Shared response contract
 
 | Graph outcome | Response to Laravel (HTTP `200`) |
 | --- | --- |
@@ -313,7 +369,9 @@ Use Laravel's reconciliation and attempt budget for eligible work.
 
 Run `node --test integrations/n8n/workflows.test.cjs` from the repository root.
 The tests exercise the committed node code and connections with synthetic
-events and responses.
+events and responses, including all four Professional template payloads and
+their status callback contract. Template approval and live delivery are
+verified separately by the Developer in S14 Task 4.
 
 The Developer accepted S13 for development after the
 [Task 8 live smoke test](../../docs/plans/v1/slices/S13-whatsapp-transport.md#live-verification-developer).
