@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Application\Customer\NormalizeCustomerPhone;
 use App\Application\Customer\RegisterCustomer;
 use App\Application\Customer\RegistrationOutcome;
 use App\Application\Customer\ResolveCustomer;
@@ -24,7 +25,7 @@ class RegisterCustomerTest extends TestCase
         $customer = (new RegisterCustomer)->handle('  José  María ', " García\tde  León ", '+34 912 345 678', 'whatsapp', '  Id:Á/+1  ');
 
         $this->assertInstanceOf(Customer::class, $customer);
-        $this->assertDatabaseHas('customers', ['id' => $customer->id, 'first_name' => 'José María', 'last_name' => 'García de León', 'phone' => '+34 912 345 678']);
+        $this->assertDatabaseHas('customers', ['id' => $customer->id, 'first_name' => 'José María', 'last_name' => 'García de León', 'phone' => '+34912345678']);
         $this->assertDatabaseHas('channel_identities', ['customer_id' => $customer->id, 'channel' => 'whatsapp', 'external_id' => '  Id:Á/+1  ']);
         $this->assertTrue($customer->is((new ResolveCustomer)->handle('whatsapp', '  Id:Á/+1  ')));
         $this->assertDatabaseCount('customers', 1);
@@ -49,30 +50,56 @@ class RegisterCustomerTest extends TestCase
     {
         $register = new RegisterCustomer;
         $first = $register->handle('Ana', 'García', '+34912345678', 'whatsapp', 'first');
-        $second = $register->handle('Ana', 'García', '+34912345678', 'whatsapp', 'second');
+        $second = $register->handle('Ana', 'García', '912 345 678', 'whatsapp', 'second', countryCode: 'ES');
 
         $this->assertNotSame($first->id, $second->id);
-        $this->assertDatabaseCount('customers', 2);
+        $this->assertSame($first->phone, $second->phone);
+        $this->assertSame(2, Customer::query()->where('phone', '+34912345678')->count());
     }
 
     #[DataProvider('validPhoneNumbers')]
-    public function test_valid_optional_phone_is_persisted(?string $phone): void
+    public function test_valid_optional_phone_is_persisted_in_e164(?string $phone, ?string $countryCode, ?string $expected): void
     {
-        $customer = (new RegisterCustomer)->handle('Ana', 'García', $phone, 'whatsapp', 'id');
+        $customer = (new RegisterCustomer)->handle('Ana', 'García', $phone, 'whatsapp', 'id', $countryCode);
 
         $this->assertInstanceOf(Customer::class, $customer);
-        $this->assertDatabaseHas('customers', ['id' => $customer->id, 'phone' => $phone]);
+        $this->assertDatabaseHas('customers', ['id' => $customer->id, 'phone' => $expected]);
     }
 
     public static function validPhoneNumbers(): array
     {
         return [
-            'no phone' => [null],
-            'seven digits' => ['1234567'],
-            'fifteen digits' => ['123456789012345'],
-            'international with spaces' => ['+34 912 345 678'],
-            'international with parentheses and hyphens' => ['+1 (212) 555-0123'],
-            'fifteen digits with separators' => ['+12 (345) 678-9012 345'],
+            'no phone or country' => [null, null, null],
+            'Spanish national' => ['612345678', 'ES', '+34612345678'],
+            'Spanish national with spaces' => ['612 345 678', 'ES', '+34612345678'],
+            'Spanish national with dots' => ['612.345.678', 'ES', '+34612345678'],
+            'Spanish bare country calling code' => ['34612345678', 'ES', '+34612345678'],
+            'Spanish international with plus' => ['+34612345678', 'ES', '+34612345678'],
+            'Spanish international with double zero' => ['0034612345678', 'ES', '+34612345678'],
+            'UK national with trunk prefix' => ['(020) 7946-0018', 'GB', '+442079460018'],
+            'explicit dialing resolves ambiguous German number' => ['+4934123456', 'DE', '+4934123456'],
+            'international outside Business country' => ['+1 (212) 555-0123', 'ES', '+12125550123'],
+            'explicit plus without a country' => ['+34 612 345 678', null, '+34612345678'],
+            'explicit double zero without a country' => ['00 34 612 345 678', null, '+34612345678'],
+        ];
+    }
+
+    #[DataProvider('historicalPhones')]
+    public function test_historical_phones_are_normalized_without_updating_the_customer(string $stored, ?string $countryCode, ?string $expected): void
+    {
+        $customer = Customer::factory()->create(['phone' => $stored]);
+
+        $this->assertSame($expected, (new NormalizeCustomerPhone)->handle($customer->phone, $countryCode));
+        $this->assertSame($stored, $customer->fresh()->phone);
+    }
+
+    public static function historicalPhones(): array
+    {
+        return [
+            'legacy national' => ['612 345 678', 'ES', '+34612345678'],
+            'legacy international' => ['+34 912 345 678', null, '+34912345678'],
+            'legacy national without country' => ['612 345 678', null, null],
+            'legacy invalid' => ['1234567', 'ES', null],
         ];
     }
 
@@ -92,7 +119,7 @@ class RegisterCustomerTest extends TestCase
     #[DataProvider('invalidInputs')]
     public function test_invalid_input_is_rejected_without_persistence(array $overrides, string $field): void
     {
-        $input = array_replace(['firstName' => 'Ana', 'lastName' => 'García', 'phone' => null, 'channel' => 'whatsapp', 'externalId' => 'id'], $overrides);
+        $input = array_replace(['firstName' => 'Ana', 'lastName' => 'García', 'phone' => null, 'channel' => 'whatsapp', 'externalId' => 'id', 'countryCode' => 'ES'], $overrides);
 
         try {
             (new RegisterCustomer)->handle(...$input);
@@ -122,7 +149,15 @@ class RegisterCustomerTest extends TestCase
             'six digit phone with separators' => [['phone' => '+1 (234) 56'], 'phone'],
             'sixteen digit phone' => [['phone' => '1234567890123456'], 'phone'],
             'sixteen digit phone with separators' => [['phone' => '+12 (345) 678-9012 3456'], 'phone'],
-            'phone with invalid character' => [['phone' => '+34 912.345.678'], 'phone'],
+            'seven digits with no valid pattern' => [['phone' => '1234567'], 'phone'],
+            'fifteen digits with no valid pattern' => [['phone' => '+12 (345) 678-9012 345'], 'phone'],
+            'phone with invalid character' => [['phone' => '+34 912/345/678'], 'phone'],
+            'invalid country calling code' => [['phone' => '+999612345678'], 'phone'],
+            'foreign country calling code without international prefix' => [['phone' => '12125550123'], 'phone'],
+            'national phone without a Business country' => [['phone' => '612345678', 'countryCode' => null], 'phone'],
+            'national phone with unsupported Business country' => [['phone' => '612345678', 'countryCode' => 'ZZ'], 'phone'],
+            'ambiguous bare calling code or German national number' => [['phone' => '4934123456', 'countryCode' => 'DE'], 'phone'],
+            'extension would change the contact destination' => [['phone' => '+34 912 345 678 ext 2'], 'phone'],
             'unsupported channel' => [['channel' => 'telegram'], 'channel'],
             'missing channel' => [['channel' => null], 'channel'],
             'missing identity' => [['externalId' => null], 'external_id'],

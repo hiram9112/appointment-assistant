@@ -76,12 +76,19 @@ class ConversationAppointmentAgentTest extends TestCase
     {
         $customer = $registered ? $this->identify() : null;
         $request = '¿Cuánto cuesta la consulta? Quiero reservar con Laura el 1 de febrero a las once.';
+        $phoneExplanation = 'El teléfono es opcional. Si nos lo das, podemos enviarte comunicaciones sobre tus citas, incluidos recordatorios. Sin él puedes reservar, pero no recibirás recordatorios.';
+        $continuedRefusal = 'Sigo prefiriendo no dar el teléfono.';
         if (! $registered) {
             $this->inbound($request);
-            ConversationAgent::fake(['Para continuar, ¿cuál es tu nombre y apellido?'])->preventStrayPrompts();
+            ConversationAgent::fake(['Para continuar, ¿cuál es tu nombre y apellido? Si quieres, puedes darme también un teléfono.'])->preventStrayPrompts();
             $this->process();
+
+            $this->inbound('Ana García. Prefiero no dar mi teléfono.');
+            ConversationAgent::fake([$phoneExplanation])->preventStrayPrompts();
+            $this->process();
+            $this->assertDatabaseCount('customers', 0);
         }
-        $origin = $this->inbound($registered ? $request : 'Ana García. Prefiero no dar mi teléfono.');
+        $origin = $this->inbound($registered ? $request : $continuedRefusal);
         $question = 'La consulta cuesta 25 €. ¿Confirmas la reserva con Laura el 1 de febrero a las once?';
         ConversationAgent::fake([
             ...($registered ? [] : [$this->toolCall('RegisterCustomerTool', ['first_name' => 'Ana', 'last_name' => 'García'])]),
@@ -110,12 +117,13 @@ class ConversationAppointmentAgentTest extends TestCase
         $this->assertDatabaseCount('appointment_audits', 0);
         if (! $registered) {
             $this->assertNull($customer->phone);
-            ConversationAgent::assertPrompted(function (AgentPrompt $prompt) use ($request): bool {
-                if ($prompt->prompt !== 'Ana García. Prefiero no dar mi teléfono.') {
+            ConversationAgent::assertPrompted(function (AgentPrompt $prompt) use ($request, $phoneExplanation, $continuedRefusal): bool {
+                if ($prompt->prompt !== $continuedRefusal) {
                     return false;
                 }
                 $this->assertSame(['status' => 'unregistered'], $this->context($prompt)['customer']);
                 $this->assertSame($request, $prompt->messages[0]->content);
+                $this->assertSame($phoneExplanation, $prompt->messages[3]->content);
 
                 return true;
             });
@@ -520,6 +528,7 @@ class ConversationAppointmentAgentTest extends TestCase
             ConversationMessage::flushEventListeners();
         }
         $customer = Customer::sole();
+        $this->assertNull($customer->phone);
         $this->assertSame($customer->id, $turn->inboundMessage->conversation->customer_id);
         $this->assertSame(AiTurnState::Failed, $turn->fresh()->state);
         $this->travelTo($turn->fresh()->next_attempt_at);
@@ -842,7 +851,12 @@ class ConversationAppointmentAgentTest extends TestCase
                 'conditional acceptance such as "sí, pero a las once"', 'never confirm the old proposal',
                 'Clarify missing dates, times, or ambiguous references first',
                 'only the latest can be confirmed', 'only current proposal',
-                'Phone is optional', 'tool result supersedes the pre-registration runtime snapshot',
+                'first name, a surname and optional phone', 'Use its result as current Customer state',
+                "Don't routinely explain why or ask for an international prefix",
+                'If they decline the phone, explain once',
+                'without it they get no reminders',
+                'If they still decline, proceed without it',
+                'If they decline registration, clarify that booking requires it',
                 'original and proposed details, including any Professional change',
                 'Prepared and pending are not completed', 'unchanged rescheduling as no change',
                 'Technical errors are not rejection, success', 'one coherent response',

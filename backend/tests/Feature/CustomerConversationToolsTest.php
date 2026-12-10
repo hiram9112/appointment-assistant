@@ -20,6 +20,7 @@ use App\Models\ConversationMessage;
 use App\Models\Customer;
 use App\Models\Professional;
 use App\Models\Service;
+use App\Models\WhatsAppInboundEvent;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
@@ -46,7 +47,7 @@ class CustomerConversationToolsTest extends TestCase
     {
         parent::setUp();
         Carbon::setTestNow('2030-01-01 12:00:00 UTC');
-        $this->business = Business::factory()->create(['timezone' => 'Europe/Madrid']);
+        $this->business = Business::factory()->create(['timezone' => 'Europe/Madrid', 'country_code' => 'ES']);
         $this->turns = app(AiTurnCoordinator::class);
         WhatsAppText::accept($this->business, 'sender', '1', 'I would like an Appointment');
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
@@ -61,7 +62,8 @@ class CustomerConversationToolsTest extends TestCase
 
         $this->assertInstanceOf(Tool::class, $registration);
         $this->assertInstanceOf(Tool::class, $read);
-        $this->assertNotEmpty($registration->description());
+        $this->assertStringContainsString('only a phone volunteered by the Contact', $registration->description());
+        $this->assertStringContainsString('Omit phone or pass null if declined', $registration->description());
         $this->assertNotEmpty($read->description());
         $this->assertSame(['first_name', 'last_name', 'phone'], array_keys($schema['properties']));
         $this->assertSame(['first_name', 'last_name'], $schema['required']);
@@ -71,7 +73,7 @@ class CustomerConversationToolsTest extends TestCase
     }
 
     #[DataProvider('optionalPhones')]
-    public function test_registration_uses_trusted_identity_and_associates_without_restarting_or_completing_the_turn(array $phone): void
+    public function test_registration_uses_trusted_identity_and_associates_without_restarting_or_completing_the_turn(array $phone, ?string $expectedPhone): void
     {
         $conversation = $this->conversation();
         $originalActivity = $conversation->last_activity_at;
@@ -79,11 +81,14 @@ class CustomerConversationToolsTest extends TestCase
         $this->claim->inboundMessage->setRelation('conversation', new Conversation([
             'channel' => 'telegram', 'sender_identity' => $other->external_id, 'customer_id' => $other->customer_id,
         ]));
+        WhatsAppInboundEvent::query()->where('inbound_message_id', $this->claim->inboundMessage->id)
+            ->sole()->update(['sender_phone' => '34912345678']);
         Carbon::setTestNow(now()->addHours(13));
         $result = $this->invokeTool($this->registration(), [
             'first_name' => '  José  María ', 'last_name' => " García\tde León ",
             'channel' => 'telegram', 'external_id' => $other->external_id, 'sender_identity' => $other->external_id,
             'customer_id' => $other->customer_id, 'business_id' => 99999999, 'conversation_id' => 99999999,
+            'country_code' => 'US', 'sender_phone' => '12125550123',
             ...$phone,
         ]);
 
@@ -91,7 +96,7 @@ class CustomerConversationToolsTest extends TestCase
         $customer = (new ResolveCustomer)->handle('whatsapp', 'sender');
         $this->assertSame(['id' => $customer->id, 'first_name' => 'José María', 'last_name' => 'García de León'], $result['customer']);
         $this->assertNotSame($other->customer_id, $customer->id);
-        $this->assertSame($phone['phone'] ?? null, $customer->phone);
+        $this->assertSame($expectedPhone, $customer->phone);
         $this->assertSame($customer->id, $conversation->fresh()->customer_id);
         $this->assertTrue($originalActivity->equalTo($conversation->fresh()->last_activity_at));
         $this->assertDatabaseCount('conversations', 1);
@@ -103,7 +108,27 @@ class CustomerConversationToolsTest extends TestCase
 
     public static function optionalPhones(): array
     {
-        return ['omitted' => [[]], 'declined' => [['phone' => null]], 'provided' => [['phone' => '+34 912 345 678']]];
+        return [
+            'omitted' => [[], null],
+            'declined' => [['phone' => null], null],
+            'provided in the trusted Business country' => [['phone' => '612 345 678'], '+34612345678'],
+        ];
+    }
+
+    public function test_missing_business_country_does_not_allow_a_country_override_or_block_registration_without_phone(): void
+    {
+        $this->business->update(['country_code' => null]);
+        $registration = $this->registration();
+        $names = ['first_name' => 'Ana', 'last_name' => 'García'];
+
+        $invalid = $this->invokeTool($registration, $names + ['phone' => '612345678', 'country_code' => 'ES']);
+        $this->assertSame('invalid_arguments', $invalid['status']);
+        $this->assertArrayHasKey('phone', $invalid['errors']);
+        $this->assertDatabaseCount('customers', 0);
+
+        $registered = $this->invokeTool($registration, $names + ['phone' => null]);
+        $this->assertSame('registered', $registered['status']);
+        $this->assertDatabaseHas('customers', ['id' => $registered['customer']['id'], 'phone' => null]);
     }
 
     public function test_same_tool_instances_resolve_fresh_identity_after_registration_and_preserve_history(): void
