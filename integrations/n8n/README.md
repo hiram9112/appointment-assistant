@@ -397,11 +397,21 @@ Use Laravel's reconciliation and attempt budget for eligible work.
 
 ## Verification
 
-Run `node --test integrations/n8n/workflows.test.cjs` from the repository root.
+Use Node.js 24, the version used in CI. From the repository root, run:
+
+```bash
+node --test integrations/n8n/workflows.test.cjs
+```
+
+GitHub Actions runs this suite on pushes and pull requests. Run it locally
+before opening or updating a pull request that changes the workflow exports,
+the test suite, or the Laravel–n8n contract.
+
 The tests exercise the committed node code and connections with synthetic
 events and responses, including all four Professional templates, the Customer
-reminder template, and their shared status callback contract. The Developer
-verifies template approval and live delivery separately.
+reminder template, and their shared status callback contract. They require no
+package installation, running services, or credentials. The Developer verifies
+template approval and live delivery separately.
 
 The Developer accepted S13 for development after the
 [Task 8 live smoke test](../../docs/plans/v1/slices/S13-whatsapp-transport.md#live-verification-developer).

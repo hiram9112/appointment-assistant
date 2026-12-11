@@ -110,3 +110,20 @@ jobs:
 
       - name: Build public web
         run: pnpm build
+
+  n8n:
+    name: n8n
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Run n8n workflow tests
+        run: node --test integrations/n8n/workflows.test.cjs
