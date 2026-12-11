@@ -249,6 +249,34 @@ class WhatsAppStatusControllerTest extends TestCase
         $this->assertSame($terminal, $delivery->terminal_at !== null);
     }
 
+    public function test_correlates_reminder_statuses_to_the_outbound_attempt_and_provider_reference(): void
+    {
+        config(['whatsapp.customer_reminders.enabled' => true]);
+        $reminder = CustomerReminder::schedule($this->business, sender: self::PhoneNumberId);
+        Http::fake([self::Webhook => Http::response(['status' => 'uncertain'])]);
+        $this->runJob($reminder);
+        Http::assertSentCount(1);
+        [$request] = Http::recorded()->sole();
+        $this->assertSame(WhatsAppDeliveryState::Uncertain, $reminder->refresh()->state);
+
+        $status = [
+            'phone_number_id' => $request['phone_number_id'],
+            'attempt_id' => $request['attempt_id'],
+            'provider_message_id' => 'wamid.reminder',
+            'status' => 'sent',
+        ];
+        $this->postStatus($reminder, array_replace($status, ['phone_number_id' => '00200']))->assertConflict();
+        $this->assertNull($reminder->refresh()->provider_message_id);
+        $this->postStatus($reminder, $status)->assertNoContent();
+        $this->assertSame(WhatsAppDeliveryState::Accepted, $reminder->refresh()->state);
+        $this->assertSame('wamid.reminder', $reminder->provider_message_id);
+
+        $this->postStatus($reminder, array_replace($status, ['attempt_id' => null, 'status' => 'delivered']))->assertNoContent();
+        $this->assertSame(WhatsAppDeliveryState::Delivered, $reminder->refresh()->state);
+        $this->assertSame($request['attempt_id'], $reminder->attempt_id);
+        $this->assertNotNull($reminder->delivered_at);
+    }
+
     #[TestWith([true])]
     #[TestWith([false])]
     public function test_late_reminder_evidence_survives_in_flight_cancellation_without_reopening_sends(bool $accepted): void

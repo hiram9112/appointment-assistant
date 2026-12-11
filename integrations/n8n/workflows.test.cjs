@@ -24,6 +24,11 @@ const templateRequest = {
   template_language: 'es',
   template_parameters: [...customerAndService, ...newSlot],
 };
+const reminderRequest = {
+  ...templateRequest,
+  template_name: 'customer_appointment_reminder',
+  template_parameters: ['Ana', 'Consulta inicial', 'Dra. Laura', ...newSlot],
+};
 const invalidRequest = { valid: false, httpStatus: 400, response: { status: 'invalid_request' } };
 
 function node(workflow, name) {
@@ -229,12 +234,13 @@ test('validates outbound JSON and sends either the phone or the BSUID with the s
   assert.deepEqual(validate(request, 'text/plain'), invalidRequest);
 });
 
-test('maps each Professional template to a phone-addressed Graph message with positional text parameters', () => {
+test('maps each Professional and Customer template to a phone-addressed Graph message with positional text parameters', () => {
   const templates = {
     professional_appointment_created: [...customerAndService, ...newSlot],
     professional_appointment_rescheduled: [...customerAndService, ...previousSlot, ...newSlot],
     professional_appointment_cancelled: [...customerAndService, ...newSlot],
     professional_appointment_unassigned: [...customerAndService, ...previousSlot],
+    [reminderRequest.template_name]: reminderRequest.template_parameters,
   };
   for (const [template_name, template_parameters] of Object.entries(templates)) {
     assert.deepEqual(validate({ ...templateRequest, template_name, template_parameters }), {
@@ -290,35 +296,55 @@ test('rejects invalid Professional template requests before producing a Graph me
   assert.deepEqual(validate(templateRequest, 'text/plain'), invalidRequest);
 });
 
-test('forwards phone-only template status callbacks on the existing status route with the send attempt ID', () => {
-  const { graphBody } = validate(templateRequest);
-  const statuses = ['sent', 'delivered', 'read', 'failed'];
-  const events = normalize({
-    field: 'messages',
-    metadata: { phone_number_id: phone },
-    statuses: statuses.map((status) => ({
-      id: providerId,
-      status,
-      recipient_id: graphBody.to,
-      biz_opaque_callback_data: graphBody.biz_opaque_callback_data,
-      ...(status === 'failed' ? { errors: [{ code: 132001 }] } : {}),
+test('rejects invalid Customer reminder routing, language and parameters before producing a Graph message', () => {
+  const [firstName, ...remainingParameters] = reminderRequest.template_parameters;
+  for (const overrides of [
+    { phone_number_id: 'invalid-sender' },
+    { recipient_phone: undefined, recipient_id: sender },
+    { recipient_phone: '+34612345678' },
+    { template_language: 'en_US' },
+    { template_parameters: templateRequest.template_parameters },
+    { template_parameters: [...reminderRequest.template_parameters, 'extra'] },
+    ...[null, 1, ' ', 'bad\0text', 'x'.repeat(1025)].map((value) => ({
+      template_parameters: [value, ...remainingParameters],
     })),
-  });
-  assert.deepEqual(events, statuses.map((status) => ({
-    route: 'status',
-    attempt: 1,
-    payload: {
-      phone_number_id: phone,
-      provider_message_id: providerId,
-      attempt_id: attempt,
-      status,
-      ...(status === 'failed' ? { provider_error_code: '132001' } : {}),
-    },
-  })));
-  for (const event of events) {
-    assert.equal(checkForward(event, { statusCode: 204 }).accepted, true);
+  ]) {
+    assert.deepEqual(validate({ ...reminderRequest, ...overrides }), invalidRequest, JSON.stringify(overrides));
   }
+  assert.equal(validate({ ...reminderRequest, template_parameters: [firstName.padEnd(1024, 'x'), ...remainingParameters] }).valid, true);
 });
+
+for (const request of [templateRequest, reminderRequest]) {
+  test(`forwards phone-only ${request.template_name} statuses with the send attempt ID`, () => {
+    const { graphBody } = validate(request);
+    const statuses = ['sent', 'delivered', 'read', 'failed'];
+    const events = normalize({
+      field: 'messages',
+      metadata: { phone_number_id: phone },
+      statuses: statuses.map((status) => ({
+        id: providerId,
+        status,
+        recipient_id: graphBody.to,
+        biz_opaque_callback_data: graphBody.biz_opaque_callback_data,
+        ...(status === 'failed' ? { errors: [{ code: 132001 }] } : {}),
+      })),
+    });
+    assert.deepEqual(events, statuses.map((status) => ({
+      route: 'status',
+      attempt: 1,
+      payload: {
+        phone_number_id: phone,
+        provider_message_id: providerId,
+        attempt_id: attempt,
+        status,
+        ...(status === 'failed' ? { provider_error_code: '132001' } : {}),
+      },
+    })));
+    for (const event of events) {
+      assert.equal(checkForward(event, { statusCode: 204 }).accepted, true);
+    }
+  });
+}
 
 test('only explicit and unambiguous Graph outcomes become accepted or rejected', () => {
   const map = ($json) => runCode(outbound, 'Normalize provider outcome', { $json }).json;

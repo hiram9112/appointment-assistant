@@ -38,7 +38,7 @@ final class N8nWhatsAppTransport implements WhatsAppTransport
             'attempt_id' => $delivery->attempt_id,
             'phone_number_id' => $delivery->senderPhoneNumberId(),
         ];
-        if ($delivery->source === WhatsAppMessageDelivery::ProfessionalSource) {
+        if (in_array($delivery->source, [WhatsAppMessageDelivery::ProfessionalSource, WhatsAppMessageDelivery::CustomerReminderSource], true)) {
             $payload += [
                 'message_type' => 'template',
                 'recipient_phone' => substr($delivery->recipient_phone, 1),

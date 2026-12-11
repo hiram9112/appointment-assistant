@@ -20,6 +20,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Fixtures\CustomerReminder;
 use Tests\TestCase;
 
 class SendWhatsAppMessageTest extends TestCase
@@ -113,6 +114,41 @@ class SendWhatsAppMessageTest extends TestCase
         $this->assertSame((string) $deliveries[1]->id, $second['delivery_id']);
         $this->assertSame(self::SenderId, $second['recipient_id']);
         $this->assertArrayNotHasKey('recipient_phone', $second);
+    }
+
+    #[TestWith([['status' => 'accepted', 'provider_message_id' => 'wamid.reminder'], 200, WhatsAppDeliveryState::Accepted, 'wamid.reminder'])]
+    #[TestWith([['status' => 'invalid_request'], 400, WhatsAppDeliveryState::Uncertain, null])]
+    public function test_submits_the_due_customer_reminder_once_with_its_template_snapshot(
+        array $response, int $status, WhatsAppDeliveryState $expected, ?string $providerMessageId,
+    ): void {
+        $this->freezeSecond();
+        config(['whatsapp.customer_reminders.enabled' => true, 'whatsapp.professional_notifications.enabled' => false]);
+        $reminder = CustomerReminder::schedule(Business::factory()->create(), sender: self::PhoneNumberId);
+        Http::fake([self::Webhook => Http::response($response, $status)]);
+
+        $this->runJob($reminder->id);
+        $this->runJob($reminder->id);
+
+        Http::assertSentCount(1);
+        [$request] = Http::recorded()->sole();
+        $reminder->refresh();
+        $this->assertTrue(Str::isUuid($reminder->attempt_id));
+        $this->assertSame('POST', $request->method());
+        $this->assertTrue($request->hasHeader('Authorization', 'Bearer outbound-test-token'));
+        $this->assertSame([
+            'delivery_id' => (string) $reminder->id,
+            'attempt_id' => $reminder->attempt_id,
+            'phone_number_id' => self::PhoneNumberId,
+            'message_type' => 'template',
+            'recipient_phone' => '34612345678',
+            'template_name' => 'customer_appointment_reminder',
+            'template_language' => 'es',
+            'template_parameters' => $reminder->template_parameters,
+        ], $request->data());
+        $this->assertSame($expected, $reminder->state);
+        $this->assertSame($providerMessageId, $reminder->provider_message_id);
+        $this->assertNull($reminder->next_attempt_at);
+        $this->assertNull($reminder->delivered_at);
     }
 
     #[TestWith([['status' => 'rejected', 'provider_error_code' => '131031'], 200, WhatsAppDeliveryState::Failed, '131031'])]

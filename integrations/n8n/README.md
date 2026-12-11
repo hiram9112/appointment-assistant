@@ -32,7 +32,8 @@ Customer identity, Conversation processing, delivery state and retries.
   metadata; see [outbound addressing and outcomes](#outbound-outcomes-and-incidents).
 - Reactive free-form text is sent within Meta's 24-hour customer-service
   window. The outbound workflow enforces a 4,096-character text limit and
-  also supports approved templates for proactive Professional notifications.
+  also supports approved templates for proactive Professional notifications
+  and Customer reminders.
 
 Provider references: [text messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/text-messages),
 [template messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/overview),
@@ -97,7 +98,7 @@ Professional routing and templates are verified.
    the production webhook path and rebinding the existing Laravel and Meta
    credentials before publishing. The same webhook continues to serve
    reactive text requests. Keep the existing inbound workflow for callbacks.
-2. Verify that all four [Professional templates](#professional-templates) are
+2. Verify that all four [Professional templates](#proactive-templates) are
    approved and available to the configured sender, with the exact shared
    Spanish language code sent by Laravel (currently `es`), static Spanish
    content, and positional parameters in the documented order. Correct the
@@ -117,6 +118,34 @@ Professional routing and templates are verified.
    for provider acceptance, actual receipt, and callback correlation. Use
    the [backend delivery inspection procedure](../../backend/README.md#inspect-professional-whatsapp-notifications)
    to check the persisted evidence.
+
+### Enable S15 Customer reminders
+
+**Developer:** Keep `WHATSAPP_CUSTOMER_REMINDERS_ENABLED=false` until the
+reminder template and sender routing are verified. This gate controls
+sending only; Laravel still schedules eligible reminders according to each
+Business's reminder policy. The Professional send gate is independent.
+
+1. Create the [Customer reminder template](../../docs/plans/v1/slices/S15-customer-reminders.md#template)
+   in Meta. Verify that `customer_appointment_reminder` is approved and
+   available to the configured sender with the exact Spanish language code
+   Laravel sends (currently `es`) and the five ordered body parameters below.
+2. Apply the reviewed migrations and verify the Business reminder policy
+   and sender mapping. Reminders use `WHATSAPP_BUSINESS_PHONE_NUMBER_MAP` and
+   the same explicit per-Business selection in
+   `WHATSAPP_PROFESSIONAL_NOTIFICATION_SENDERS` when a Business has multiple
+   senders, even if Professional sending is disabled.
+3. Update **Validate send request** in the existing outbound workflow from
+   the export and publish it with the existing webhook path and credentials.
+   The existing inbound workflow handles status callbacks and Customer replies.
+4. Inspect pending `customer_reminder` deliveries and configure authorized
+   test recipients before enabling the gate. Reload Laravel configuration
+   and restart its workers after enabling it. Follow the
+   [S15 live smoke test](../../docs/plans/v1/slices/S15-customer-reminders.md#developer-live-smoke-test)
+   to verify receipt, timing and callback correlation.
+
+Receiving a reminder does not establish Customer identity or Appointment
+authorization. Replies go through the existing conversational identity flow.
 
 ### Meta System User access token
 
@@ -229,10 +258,10 @@ Customer record. The Business `phone_number_id` is a separate field.
 The workflow processes `sent`, `delivered`, `read` and
 `failed` independently through the status endpoint. The payload carries
 `biz_opaque_callback_data` as `attempt_id` when present, and a bounded error
-code for a failure when available. The same route handles reactive and
-Professional template statuses without requiring a recipient BSUID. Laravel
-records delivery evidence when it receives the callback; it does not
-backdate receipt using provider timestamps.
+code for a failure when available. The same route handles reactive,
+Professional and Customer reminder statuses without requiring a recipient
+BSUID. Laravel records delivery evidence when it receives the callback; it
+does not backdate receipt using provider timestamps.
 
 The workflow forwards items serially within a notification. It allows up to
 three attempts per item, with a two-second delay and a ten-second request
@@ -329,7 +358,7 @@ against Meta; the cause remains unconfirmed. Deterministic tests cover the
 BSUID-only request shape. Successful live delivery using that address was
 not verified.
 
-### Professional templates
+### Proactive templates
 
 For `template`, Laravel sends `recipient_phone` (E.164 digits without `+`),
 `template_name`, `template_language` (the Spanish provider code), and
@@ -344,6 +373,7 @@ array to positional `text` parameters in a single `body` component.
 | `professional_appointment_rescheduled` | Customer name, Service name, previous date, previous time range, new date, new time range |
 | `professional_appointment_cancelled` | Customer name, Service name, date, time range |
 | `professional_appointment_unassigned` | Customer name, Service name, previous date, previous time range |
+| `customer_appointment_reminder` | Customer first name, Service name, Professional display name, date, time range |
 
 Laravel supplies Business-local dates (`DD/MM/YYYY`) and time ranges
 (`HH:mm–HH:mm`). n8n validates the template name and parameter count and does
@@ -369,9 +399,9 @@ Use Laravel's reconciliation and attempt budget for eligible work.
 
 Run `node --test integrations/n8n/workflows.test.cjs` from the repository root.
 The tests exercise the committed node code and connections with synthetic
-events and responses, including all four Professional template payloads and
-their status callback contract. Template approval and live delivery are
-verified separately by the Developer in S14 Task 4.
+events and responses, including all four Professional templates, the Customer
+reminder template, and their shared status callback contract. The Developer
+verifies template approval and live delivery separately.
 
 The Developer accepted S13 for development after the
 [Task 8 live smoke test](../../docs/plans/v1/slices/S13-whatsapp-transport.md#live-verification-developer).
