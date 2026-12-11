@@ -54,8 +54,7 @@ class WhatsAppMessageDelivery extends Model
     #[Scope]
     protected function readyToSend(Builder $query, CarbonInterface $now, int $maxAttempts): void
     {
-        $query->where('source', '<>', self::CustomerReminderSource)
-            ->whereNull('terminal_at')->where('attempt_count', '<', $maxAttempts)
+        $query->whereNull('terminal_at')->where('attempt_count', '<', $maxAttempts)
             ->where(fn (Builder $states) => $states->where('state', WhatsAppDeliveryState::Pending)
                 ->orWhere(fn (Builder $retry) => $retry->where('state', WhatsAppDeliveryState::Failed)
                     ->where('next_attempt_at', '<=', $now)));

@@ -2,10 +2,12 @@
 
 namespace Tests\Feature;
 
+use App\Application\Appointment\CancelAppointment;
 use App\Application\WhatsApp\AcceptWhatsAppInboundMessage;
 use App\Application\WhatsApp\ReconcileWhatsAppDeliveries;
 use App\Application\WhatsApp\SendWhatsAppDelivery;
 use App\Application\WhatsApp\WhatsAppDeliveryState;
+use App\Application\WhatsApp\WhatsAppTransport;
 use App\Jobs\SendWhatsAppMessage;
 use App\Models\Business;
 use App\Models\WhatsAppMessageDelivery;
@@ -16,6 +18,8 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Fixtures\CustomerReminder;
+use Tests\Fixtures\FakeWhatsAppTransport;
 use Tests\TestCase;
 
 class WhatsAppStatusControllerTest extends TestCase
@@ -245,6 +249,43 @@ class WhatsAppStatusControllerTest extends TestCase
         $this->assertSame($terminal, $delivery->terminal_at !== null);
     }
 
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_late_reminder_evidence_survives_in_flight_cancellation_without_reopening_sends(bool $accepted): void
+    {
+        config(['whatsapp.customer_reminders.enabled' => true]);
+        $reminder = CustomerReminder::schedule($this->business, sender: self::PhoneNumberId);
+        $appointment = $reminder->appointmentAudit->appointment;
+        $transport = new FakeWhatsAppTransport(function () use ($appointment, $accepted): array {
+            app(CancelAppointment::class)->handle($this->business, $appointment->customer_id, $appointment->id, 'system', 'scheduler', 'internal');
+
+            return $accepted
+                ? ['state' => WhatsAppDeliveryState::Accepted, 'provider_message_id' => 'wamid.example']
+                : ['state' => WhatsAppDeliveryState::Failed, 'provider_error_code' => '130429'];
+        });
+        $this->app->instance(WhatsAppTransport::class, $transport);
+        $this->runJob($reminder);
+        $this->assertSame('cancelled', $appointment->refresh()->status);
+        $this->assertSame('appointment_cancelled', $reminder->refresh()->terminal_reason);
+        $this->assertSame($accepted ? WhatsAppDeliveryState::Accepted : WhatsAppDeliveryState::Sending, $reminder->state);
+        $this->assertNull($reminder->next_attempt_at);
+
+        $attempt = $reminder->attempt_id;
+        $terminal = $reminder->terminal_at;
+        $this->postStatus($reminder, ['phone_number_id' => '00200'])->assertConflict();
+        $this->postStatus($reminder)->assertNoContent();
+        $this->postStatus($reminder, ['attempt_id' => null, 'status' => 'read'])->assertNoContent();
+        $this->runJob($reminder);
+
+        $this->assertCount(1, $transport->sent);
+        $this->assertSame(WhatsAppDeliveryState::Delivered, $reminder->refresh()->state);
+        $this->assertSame($attempt, $reminder->attempt_id);
+        $this->assertSame('wamid.example', $reminder->provider_message_id);
+        $this->assertTrue($reminder->terminal_at->equalTo($terminal));
+        $this->assertNull($reminder->delivery_evidence_order);
+        $this->assertNull($reminder->terminal_handled_at);
+    }
+
     private function acceptedDelivery(): WhatsAppMessageDelivery
     {
         $delivery = $this->createDelivery('inbound');
@@ -276,7 +317,7 @@ class WhatsAppStatusControllerTest extends TestCase
     private function event(WhatsAppMessageDelivery $delivery): array
     {
         return [
-            'phone_number_id' => $delivery->inboundEvent->phone_number_id,
+            'phone_number_id' => $delivery->senderPhoneNumberId(),
             'attempt_id' => $delivery->attempt_id,
             'provider_message_id' => 'wamid.example',
             'status' => 'delivered',

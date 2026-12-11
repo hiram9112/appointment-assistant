@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Application\Conversation\AiTurnState;
 use App\Application\Conversation\ConversationAgent;
 use App\Application\WhatsApp\WhatsAppDeliveryState;
+use App\Application\WhatsApp\WhatsAppTransport;
 use App\Jobs\SendWhatsAppMessage;
 use App\Models\AiTurn;
 use App\Models\Appointment;
@@ -25,6 +26,8 @@ use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Laravel\Ai\Responses\Data\ToolCall;
+use Tests\Fixtures\CustomerReminder;
+use Tests\Fixtures\FakeWhatsAppTransport;
 use Tests\TestCase;
 
 class WhatsAppRuntimeTest extends TestCase
@@ -140,6 +143,47 @@ class WhatsAppRuntimeTest extends TestCase
             Http::assertSent(fn (Request $request): bool => $request['attempt_id'] === $resultDelivery->attempt_id
                 && $request['recipient_id'] === 'US.SENDER'
                 && $request['recipient_phone'] === '12025550100');
+        } finally {
+            $redis->clear('default');
+            $redis->clear('whatsapp-delivery');
+        }
+    }
+
+    public function test_scheduler_discovers_due_reminder_and_the_existing_redis_worker_sends_it_once(): void
+    {
+        $this->travelTo('2030-01-01 12:00:00 UTC');
+        $reminder = CustomerReminder::schedule(Business::factory()->create(), startsInMinutes: 11);
+        config([
+            'cache.default' => 'array',
+            'database.redis.options.prefix' => 'whatsapp-runtime-test-'.Str::uuid().':',
+            'queue.default' => 'redis',
+            'queue.connections.redis.queue' => 'default',
+            'whatsapp.customer_reminders.enabled' => true,
+        ]);
+        $transport = new FakeWhatsAppTransport;
+        $this->app->instance(WhatsAppTransport::class, $transport);
+        /** @var RedisQueue $redis */
+        $redis = Queue::connection('redis');
+
+        try {
+            $this->runScheduleTick();
+            $this->assertSame(0, $redis->pendingSize('whatsapp-delivery'));
+
+            $this->travelTo($reminder->scheduled_at);
+            $this->runScheduleTick();
+            $this->assertSame(1, $redis->pendingSize('whatsapp-delivery'));
+            $redis->clear('whatsapp-delivery');
+
+            $this->travel(30)->seconds();
+            $this->runScheduleTick();
+            $this->assertSame(1, $redis->pendingSize('whatsapp-delivery'));
+            Queue::push(new SendWhatsAppMessage($reminder->id));
+            $this->workQueue('whatsapp-delivery');
+
+            $this->assertCount(1, $transport->sent);
+            $this->assertSame(1, $reminder->refresh()->attempt_count);
+            $this->assertSame(WhatsAppDeliveryState::Accepted, $reminder->state);
+            $this->assertDatabaseCount('failed_jobs', 0);
         } finally {
             $redis->clear('default');
             $redis->clear('whatsapp-delivery');

@@ -20,6 +20,9 @@ return [
         'enabled' => env('WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED', false) === true,
         'senders' => is_object($notificationSenders) ? (array) $notificationSenders : null,
     ],
+    'customer_reminders' => [
+        'enabled' => env('WHATSAPP_CUSTOMER_REMINDERS_ENABLED', false) === true,
+    ],
     'delivery' => [
         'max_attempts' => $positiveInteger(env('WHATSAPP_DELIVERY_MAX_ATTEMPTS')) ?: 3,
         'retry_delays_seconds' => $retryDelays !== [] && ! in_array(false, $retryDelays, true) ? $retryDelays : [30, 120],

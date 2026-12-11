@@ -3,10 +3,14 @@
 namespace App\Application\WhatsApp;
 
 use App\Application\Conversation\AiTurnState;
+use App\Application\Customer\NormalizeCustomerPhone;
 use App\Jobs\ProcessConversationTurn;
+use App\Models\Appointment;
+use App\Models\AppointmentAudit;
 use App\Models\Conversation;
 use App\Models\WhatsAppInboundEvent;
 use App\Models\WhatsAppMessageDelivery;
+use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
@@ -15,6 +19,8 @@ use Throwable;
 
 final class WhatsAppWorkEligibility
 {
+    public function __construct(private NormalizeCustomerPhone $phones) {}
+
     /** The caller holds the participant lock and is about to authorize a claim or one of its writes. */
     public function canProcess(Conversation $conversation, int $inboundId): bool
     {
@@ -39,15 +45,59 @@ final class WhatsAppWorkEligibility
                 )));
     }
 
-    public function eligibleDeliveries(EloquentBuilder $query): EloquentBuilder
+    public function eligibleDeliveries(EloquentBuilder $query, CarbonInterface $now): EloquentBuilder
     {
-        if (! config('whatsapp.professional_notifications.enabled')) {
-            return $this->eligibleReactiveDeliveries($query);
+        return $query->where(function (EloquentBuilder $sources) use ($now): void {
+            $sources->where($this->eligibleReactiveDeliveries(...));
+            if (config('whatsapp.professional_notifications.enabled')) {
+                $sources->orWhere($this->eligibleProfessionalDeliveries(...));
+            }
+            if (config('whatsapp.customer_reminders.enabled')) {
+                $sources->orWhere(fn (EloquentBuilder $reminder) => $this->eligibleReminderDeliveries($reminder, $now));
+            }
+        });
+    }
+
+    /** Check the immutable revision and routing snapshots against the locked Appointment. */
+    public function reminderInvalidationReason(WhatsAppMessageDelivery $delivery, Appointment $appointment): ?string
+    {
+        $revision = AppointmentAudit::query()->where('appointment_id', $appointment->id)
+            ->where(fn (EloquentBuilder $audits) => $audits->where('action', 'created')
+                ->orWhere(fn (EloquentBuilder $reschedule) => $reschedule->where('action', 'rescheduled')->whereRaw(<<<'SQL'
+                    (before_state->>'starts_at', before_state->>'ends_at', before_state->>'professional_id')
+                    IS DISTINCT FROM
+                    (after_state->>'starts_at', after_state->>'ends_at', after_state->>'professional_id')
+                    SQL)))
+            ->orderByDesc('id')->first(['id', 'after_state']);
+        $slot = $revision?->after_state;
+        if ($revision?->id !== $delivery->appointment_audit_id
+            || ($slot['customer_id'] ?? null) !== $appointment->customer_id
+            || ($slot['service_id'] ?? null) !== $appointment->service_id
+            || ($slot['professional_id'] ?? null) !== $appointment->professional_id
+            || ($slot['starts_at'] ?? null) !== $appointment->starts_at->utc()->toJSON()
+            || ($slot['ends_at'] ?? null) !== $appointment->ends_at->utc()->toJSON()) {
+            return 'appointment_schedule_changed';
         }
 
-        return $query->where(fn (EloquentBuilder $sources) => $sources
-            ->where($this->eligibleReactiveDeliveries(...))
-            ->orWhere($this->eligibleProfessionalDeliveries(...)));
+        $business = $appointment->service->business;
+        if (ProactiveWhatsAppSender::forBusiness($business->id)['phone_number_id'] !== $delivery->phone_number_id) {
+            return 'reminder_sender_changed';
+        }
+        if ($this->phones->handle($appointment->customer->phone, $business->country_code) !== $delivery->recipient_phone) {
+            return 'reminder_recipient_changed';
+        }
+
+        return null;
+    }
+
+    private function eligibleReminderDeliveries(EloquentBuilder $query, CarbonInterface $now): EloquentBuilder
+    {
+        return $query->where('source', WhatsAppMessageDelivery::CustomerReminderSource)
+            ->where('scheduled_at', '<=', $now)
+            ->whereHas('appointmentAudit.appointment', fn (EloquentBuilder $appointment) => $appointment
+                ->where('status', 'confirmed')->where('starts_at', '>', $now))
+            ->whereNotExists(fn (Builder $suspension) => $suspension->from('whatsapp_channel_suspensions')
+                ->whereColumn('phone_number_id', 'whatsapp_message_deliveries.phone_number_id'));
     }
 
     private function eligibleProfessionalDeliveries(EloquentBuilder $query): EloquentBuilder

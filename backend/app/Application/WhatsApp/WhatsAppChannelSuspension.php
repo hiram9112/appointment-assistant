@@ -15,6 +15,19 @@ final class WhatsAppChannelSuspension
         DB::select("select pg_advisory_xact_lock_shared(hashtext('whatsapp_channel_suspension'), hashtext(?))", [$phoneNumberId]);
     }
 
+    public static function tryLockForWork(string $phoneNumberId): bool
+    {
+        return DB::selectOne(
+            "select pg_try_advisory_xact_lock_shared(hashtext('whatsapp_channel_suspension'), hashtext(?)) as acquired",
+            [$phoneNumberId],
+        )->acquired;
+    }
+
+    public static function isSuspended(string $phoneNumberId): bool
+    {
+        return DB::table('whatsapp_channel_suspensions')->where('phone_number_id', $phoneNumberId)->exists();
+    }
+
     public function suspendForFailure(WhatsAppMessageDelivery $delivery, ?string $code): void
     {
         if ($delivery->source !== WhatsAppMessageDelivery::ReactiveSource || ! in_array($code, self::ConfigurationErrors, true)) {

@@ -2,6 +2,7 @@
 
 namespace App\Application\WhatsApp;
 
+use App\Models\Appointment;
 use App\Models\WhatsAppMessageDelivery;
 use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Builder;
@@ -13,7 +14,7 @@ final class ReconcileWhatsAppDeliveries
 
     public function __construct(
         private WhatsAppDeliveryLifecycle $lifecycle,
-        private N8nWhatsAppTransport $transport,
+        private WhatsAppTransport $transport,
         private InterruptWhatsAppConversation $interrupt,
         private WhatsAppWorkEligibility $eligibility,
     ) {}
@@ -37,21 +38,24 @@ final class ReconcileWhatsAppDeliveries
     private function expireDueStates(int $batchSize, CarbonInterface $now): void
     {
         $maxAttempts = $this->lifecycle->maxAttempts();
-        $expired = WhatsAppMessageDelivery::query()->with('inboundEvent')->whereNull('terminal_at')
-            ->where('source', '<>', WhatsAppMessageDelivery::CustomerReminderSource)
+        $expired = WhatsAppMessageDelivery::query()->with('inboundEvent', 'appointmentAudit')->whereNull('terminal_at')
             ->where(fn (Builder $states) => $states
                 ->where(fn (Builder $sending) => $sending->where('state', WhatsAppDeliveryState::Sending)
                     ->where('claimed_until', '<=', $now))
                 ->orWhere(fn (Builder $uncertain) => $uncertain->where('state', WhatsAppDeliveryState::Uncertain)
                     ->where('uncertain_until', '<=', $now))
                 ->orWhere(fn (Builder $failed) => $failed->where('state', WhatsAppDeliveryState::Failed)
-                    ->whereNotNull('next_attempt_at')->where('attempt_count', '>=', $maxAttempts)))
+                    ->whereNotNull('next_attempt_at')->where('attempt_count', '>=', $maxAttempts))
+                ->orWhere(fn (Builder $reminder) => $reminder->where('source', WhatsAppMessageDelivery::CustomerReminderSource)
+                    ->whereNotIn('state', [WhatsAppDeliveryState::Accepted, WhatsAppDeliveryState::Delivered])
+                    ->whereRelation('appointmentAudit.appointment', 'starts_at', '<=', $now)))
             ->orderBy('id')->limit($batchSize)->get();
 
         foreach ($expired as $delivery) {
             $this->lifecycle->updateUnderLock(
                 $delivery,
-                fn (WhatsAppMessageDelivery $locked) => $this->lifecycle->expireDueState($locked, now()),
+                fn (WhatsAppMessageDelivery $locked, ?Appointment $appointment) => $this->lifecycle->expireDueState($locked, now(), $appointment),
+                lockReminderAppointment: true,
             );
         }
     }
@@ -61,7 +65,8 @@ final class ReconcileWhatsAppDeliveries
         $cycle = Cache::get(self::CycleKey);
         $afterId = $cycle['after'] ?? 0;
         $throughId = $cycle['through'] ?? (int) WhatsAppMessageDelivery::query()->max('id');
-        $ids = $this->eligibility->eligibleDeliveries(WhatsAppMessageDelivery::query()->readyToSend(now(), $this->lifecycle->maxAttempts()))
+        $now = now();
+        $ids = $this->eligibility->eligibleDeliveries(WhatsAppMessageDelivery::query()->readyToSend($now, $this->lifecycle->maxAttempts()), $now)
             ->where('id', '>', $afterId)->where('id', '<=', $throughId)
             ->orderBy('id')->limit($batchSize)->pluck('id');
 

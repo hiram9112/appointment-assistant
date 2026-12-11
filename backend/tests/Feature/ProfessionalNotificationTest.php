@@ -408,7 +408,7 @@ class ProfessionalNotificationTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_exact_lead_time_reminder_is_persisted_and_excluded_from_all_existing_send_paths(): void
+    public function test_exact_lead_time_reminder_is_persisted_but_the_default_send_gate_excludes_it_from_send_paths(): void
     {
         [$business, $customer, $service, $professional] = $this->schedule();
         $business->update(['customer_reminders_enabled' => true, 'customer_reminder_minutes' => 1440]);

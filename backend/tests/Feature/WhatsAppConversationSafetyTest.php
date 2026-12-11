@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Application\Appointment\RecordProfessionalNotifications;
 use App\Application\Conversation\AiTurnClaim;
 use App\Application\Conversation\AiTurnCoordinator;
 use App\Application\Conversation\AiTurnOutcome;
@@ -14,6 +15,7 @@ use App\Application\Conversation\ReconcileConversationTurns;
 use App\Application\WhatsApp\ReconcileWhatsAppDeliveries;
 use App\Application\WhatsApp\SendWhatsAppDelivery;
 use App\Application\WhatsApp\WhatsAppDeliveryState;
+use App\Application\WhatsApp\WhatsAppTransport;
 use App\Jobs\ProcessConversationTurn;
 use App\Jobs\SendWhatsAppMessage;
 use App\Models\AiTurn;
@@ -28,10 +30,13 @@ use App\Models\WhatsAppMessageDelivery;
 use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
+use Tests\Fixtures\CustomerReminder;
+use Tests\Fixtures\FakeWhatsAppTransport;
 use Tests\TestCase;
 
 class WhatsAppConversationSafetyTest extends TestCase
@@ -325,6 +330,44 @@ class WhatsAppConversationSafetyTest extends TestCase
         Http::assertSentCount(2);
     }
 
+    #[TestWith([false, 'provider_rejected'])]
+    #[TestWith([true, 'provider_delivery_failed'])]
+    public function test_reminder_provider_failure_leaves_the_conversation_proposal_and_other_deliveries_eligible(bool $callback, string $reason): void
+    {
+        config(['whatsapp.customer_reminders.enabled' => true, 'whatsapp.professional_notifications.enabled' => true]);
+        [$proposal, $appointment] = $this->requestCancellation();
+        $reminder = CustomerReminder::schedule($this->business, $appointment, leadMinutes: (int) now()->diffInMinutes($appointment->starts_at));
+        $appointment->professional->update(['notification_phone' => '+34623456789']);
+        DB::transaction(fn () => app(RecordProfessionalNotifications::class)->handle($this->business, $reminder->appointmentAudit));
+        $professional = WhatsAppMessageDelivery::query()->where('source', WhatsAppMessageDelivery::ProfessionalSource)->sole();
+        $reply = $this->delivery('prepare');
+        $transport = new FakeWhatsAppTransport(fn (WhatsAppMessageDelivery $delivery): array => $delivery->is($reminder) && ! $callback
+            ? ['state' => WhatsAppDeliveryState::Failed, 'provider_error_code' => '131031']
+            : ['state' => WhatsAppDeliveryState::Accepted, 'provider_message_id' => 'wamid.fake.'.$delivery->id]);
+        $this->app->instance(WhatsAppTransport::class, $transport);
+        $this->send($reminder);
+        if ($callback) {
+            $this->postDeliveryStatus($reminder, 'failed', '131031');
+        }
+
+        Queue::fake();
+        app(ReconcileWhatsAppDeliveries::class)();
+        Queue::assertPushed(SendWhatsAppMessage::class, fn ($job) => $job->deliveryId === $reply->id);
+        Queue::assertPushed(SendWhatsAppMessage::class, fn ($job) => $job->deliveryId === $professional->id);
+        Queue::assertNotPushed(SendWhatsAppMessage::class, fn ($job) => $job->deliveryId === $reminder->id);
+
+        $this->send($reply);
+        $this->send($professional);
+        $this->assertSame([$reminder->id, $reply->id, $professional->id], array_column($transport->sent, 'id'));
+        $this->assertSame($reason, $reminder->refresh()->terminal_reason);
+        $this->assertNull($reminder->terminal_handled_at);
+        $this->assertFalse($reminder->terminal_blocks_successors);
+        $this->assertDatabaseCount('whatsapp_channel_suspensions', 0);
+        $this->assertSame(AppointmentProposalState::Pending, $proposal->refresh()->state);
+        $this->assertNull($proposal->conversation->interrupted_at);
+        $this->assertSame('confirmed', $appointment->refresh()->status);
+    }
+
     /** @return array{AppointmentProposal, Appointment} */
     private function requestCancellation(): array
     {
@@ -385,7 +428,7 @@ class WhatsAppConversationSafetyTest extends TestCase
     {
         $delivery->refresh();
         $this->withToken('test-inbound-token')->postJson('/api/integrations/whatsapp/status', [
-            'phone_number_id' => $delivery->inboundEvent->phone_number_id,
+            'phone_number_id' => $delivery->senderPhoneNumberId(),
             'attempt_id' => $delivery->attempt_id, 'provider_message_id' => $delivery->provider_message_id,
             'status' => $status, 'provider_error_code' => $code,
         ])->assertNoContent();

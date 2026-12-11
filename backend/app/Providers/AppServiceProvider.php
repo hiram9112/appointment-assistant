@@ -4,7 +4,9 @@ namespace App\Providers;
 
 use App\Application\Availability\AppointmentOccupancy;
 use App\Application\Availability\PostgresAppointmentOccupancy;
+use App\Application\WhatsApp\N8nWhatsAppTransport;
 use App\Application\WhatsApp\WhatsAppDeliveryReady;
+use App\Application\WhatsApp\WhatsAppTransport;
 use App\Jobs\SendWhatsAppMessage;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Event;
@@ -18,6 +20,7 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->bind(AppointmentOccupancy::class, PostgresAppointmentOccupancy::class);
+        $this->app->bind(WhatsAppTransport::class, N8nWhatsAppTransport::class);
     }
 
     /**

@@ -3,6 +3,7 @@
 namespace App\Application\WhatsApp;
 
 use App\Application\Conversation\ConversationParticipantLock;
+use App\Models\Appointment;
 use App\Models\WhatsAppMessageDelivery;
 use Carbon\CarbonInterface;
 use Closure;
@@ -37,19 +38,22 @@ final class WhatsAppDeliveryLifecycle
     /**
      * @template TResult
      *
-     * @param  Closure(WhatsAppMessageDelivery): TResult  $update
+     * @param  Closure(WhatsAppMessageDelivery, ?Appointment): TResult  $update
      * @return TResult
      */
-    public function updateUnderLock(WhatsAppMessageDelivery $candidate, Closure $update): mixed
+    public function updateUnderLock(WhatsAppMessageDelivery $candidate, Closure $update, bool $lockReminderAppointment = false): mixed
     {
         $inbound = $candidate->inboundEvent;
 
-        return DB::transaction(function () use ($candidate, $inbound, $update): mixed {
+        return DB::transaction(function () use ($candidate, $inbound, $update, $lockReminderAppointment): mixed {
             if ($inbound !== null) {
                 $this->participantLock->acquire($inbound->business_id, 'whatsapp', $inbound->sender_id);
             }
+            $appointment = $lockReminderAppointment && $candidate->source === WhatsAppMessageDelivery::CustomerReminderSource
+                ? $candidate->appointmentAudit->appointment()->lockForUpdate()->firstOrFail()
+                : null;
             $delivery = WhatsAppMessageDelivery::query()->lockForUpdate()->findOrFail($candidate->id);
-            $result = $update($delivery);
+            $result = $update($delivery, $appointment);
 
             if ($delivery->isDirty() && ! $delivery->save()) {
                 throw new LogicException('The WhatsApp delivery update could not be persisted.');
@@ -90,9 +94,9 @@ final class WhatsAppDeliveryLifecycle
         }
     }
 
-    public function expireDueState(WhatsAppMessageDelivery $delivery, CarbonInterface $now): void
+    public function expireDueState(WhatsAppMessageDelivery $delivery, CarbonInterface $now, ?Appointment $appointment = null): void
     {
-        if ($delivery->terminal_at !== null) {
+        if ($delivery->terminal_at !== null || $this->expireReminder($delivery, $appointment, $now)) {
             return;
         }
 
@@ -104,6 +108,18 @@ final class WhatsAppDeliveryLifecycle
             && $delivery->attempt_count >= $this->maxAttempts()) {
             $this->markTerminal($delivery, 'retry_exhausted', $now);
         }
+    }
+
+    public function expireReminder(WhatsAppMessageDelivery $delivery, ?Appointment $appointment, CarbonInterface $now): bool
+    {
+        if ($appointment === null || $appointment->starts_at->gt($now)
+            || in_array($delivery->state, [WhatsAppDeliveryState::Accepted, WhatsAppDeliveryState::Delivered], true)) {
+            return false;
+        }
+
+        $this->markTerminal($delivery, 'appointment_started', $now);
+
+        return true;
     }
 
     public function markTerminal(WhatsAppMessageDelivery $delivery, string $reason, CarbonInterface $now): void

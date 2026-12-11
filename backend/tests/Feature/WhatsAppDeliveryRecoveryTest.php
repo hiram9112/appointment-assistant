@@ -2,19 +2,25 @@
 
 namespace Tests\Feature;
 
+use App\Application\Appointment\AppendAppointmentAudit;
 use App\Application\WhatsApp\AcceptWhatsAppInboundMessage;
 use App\Application\WhatsApp\ReconcileWhatsAppDeliveries;
 use App\Application\WhatsApp\SendWhatsAppDelivery;
 use App\Application\WhatsApp\WhatsAppDeliveryState;
+use App\Application\WhatsApp\WhatsAppTransport;
 use App\Jobs\SendWhatsAppMessage;
 use App\Models\Business;
+use App\Models\Service;
 use App\Models\WhatsAppMessageDelivery;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Fixtures\CustomerReminder;
+use Tests\Fixtures\FakeWhatsAppTransport;
 use Tests\TestCase;
 
 class WhatsAppDeliveryRecoveryTest extends TestCase
@@ -178,6 +184,232 @@ class WhatsAppDeliveryRecoveryTest extends TestCase
         Queue::assertPushed(SendWhatsAppMessage::class, fn ($job) => $job->deliveryId === $second->id);
         $this->assertSame(0, $first->refresh()->attempt_count);
         $this->assertSame(0, $second->refresh()->attempt_count);
+    }
+
+    public function test_future_reminders_do_not_use_capacity_and_due_reminders_recover_without_a_dispatch(): void
+    {
+        config([
+            'whatsapp.customer_reminders.enabled' => true,
+            'whatsapp.professional_notifications.enabled' => true,
+            'whatsapp.delivery.reconciliation_batch_size' => 1,
+        ]);
+        $reminder = CustomerReminder::schedule(Business::factory()->create(), startsInMinutes: 11);
+        $reactive = $this->createDelivery('mixed');
+        $appointment = $reminder->appointmentAudit->appointment;
+        $professional = WhatsAppMessageDelivery::query()->create([
+            'source' => WhatsAppMessageDelivery::ProfessionalSource,
+            'appointment_audit_id' => $reminder->appointment_audit_id,
+            'professional_id' => $appointment->professional_id,
+            'phone_number_id' => $reminder->phone_number_id,
+            'recipient_phone' => '+34623456789',
+            'template_name' => 'professional_appointment_created',
+            'template_language' => 'es',
+            'template_parameters' => ['Ana', 'Consulta', '01/01/2030', '12:11–12:41'],
+        ]);
+        $transport = $this->fakeReminderTransport();
+        $this->travelTo($reminder->scheduled_at->subSecond());
+        $this->runJob($reminder);
+
+        foreach ([$reactive, $professional] as $delivery) {
+            Queue::fake([SendWhatsAppMessage::class]);
+            $this->reconcile();
+            $this->runQueuedDelivery($delivery);
+        }
+        $this->assertSame(0, $reminder->refresh()->attempt_count);
+
+        Queue::fake([SendWhatsAppMessage::class]);
+        $this->travelTo($reminder->scheduled_at);
+        $this->reconcile();
+        $this->runQueuedDelivery($reminder);
+        $this->runJob($reminder);
+
+        $this->assertSame([$reactive->id, $professional->id, $reminder->id], array_column($transport->sent, 'id'));
+        $this->assertSame(WhatsAppDeliveryState::Accepted, $reminder->refresh()->state);
+        $this->assertSame(1, $reminder->attempt_count);
+    }
+
+    #[TestWith(['disabled'])]
+    #[TestWith(['unavailable'])]
+    #[TestWith(['suspended'])]
+    public function test_reconciliation_expires_reminders_at_appointment_start_without_transport(string $obstacle): void
+    {
+        config(['whatsapp.customer_reminders.enabled' => $obstacle !== 'disabled']);
+        $reminder = CustomerReminder::schedule(Business::factory()->create(), startsInMinutes: 1, leadMinutes: 1, sender: '00100');
+        $start = $reminder->appointmentAudit->appointment->starts_at;
+        $transport = $this->fakeReminderTransport();
+        $transport->configured = $obstacle !== 'unavailable';
+        if ($obstacle === 'suspended') {
+            $reactive = $this->createDelivery('suspending');
+            DB::table('whatsapp_channel_suspensions')->insert([
+                'phone_number_id' => $reminder->phone_number_id, 'delivery_id' => $reactive->id,
+                'provider_error_code' => '131031', 'suspended_at' => now(),
+            ]);
+            Queue::fake([SendWhatsAppMessage::class]);
+        }
+
+        $this->travelTo($start->subSecond());
+        $this->reconcile();
+        $this->runJob($reminder);
+        $this->assertNull($reminder->refresh()->terminal_at);
+
+        $this->travelTo($start);
+        $this->reconcile();
+        $this->runJob($reminder);
+
+        Queue::assertNotPushed(SendWhatsAppMessage::class);
+        $this->assertSame([], $transport->sent);
+        $this->assertSame(0, $reminder->refresh()->attempt_count);
+        $this->assertSame('appointment_started', $reminder->terminal_reason);
+        $this->assertTrue($reminder->terminal_at->equalTo($start));
+    }
+
+    #[TestWith([60])]
+    #[TestWith([61])]
+    public function test_a_proven_temporary_reminder_rejection_cannot_retry_at_or_after_appointment_start(int $delay): void
+    {
+        config(['whatsapp.customer_reminders.enabled' => true, 'whatsapp.delivery.retry_delays_seconds' => [$delay]]);
+        $reminder = CustomerReminder::schedule(Business::factory()->create(), startsInMinutes: 1, leadMinutes: 1);
+        $transport = $this->fakeReminderTransport(fn () => ['state' => WhatsAppDeliveryState::Failed, 'provider_error_code' => '130429']);
+        $this->runJob($reminder);
+        $this->assertTrue($reminder->refresh()->next_attempt_at->equalTo(now()->addSeconds($delay)));
+        $attempt = $reminder->attempt_id;
+        $this->travel(60)->seconds();
+
+        $this->reconcile();
+        $this->runJob($reminder);
+
+        $this->assertCount(1, $transport->sent);
+        $this->assertSame($attempt, $reminder->refresh()->attempt_id);
+        $this->assertSame('appointment_started', $reminder->terminal_reason);
+        $this->assertNull($reminder->next_attempt_at);
+        Queue::assertNotPushed(SendWhatsAppMessage::class);
+    }
+
+    public function test_reminder_retries_only_after_backoff_and_does_not_retry_an_uncertain_attempt(): void
+    {
+        config(['whatsapp.customer_reminders.enabled' => true]);
+        $reminder = CustomerReminder::schedule(Business::factory()->create());
+        $transport = $this->fakeReminderTransport(fn (WhatsAppMessageDelivery $delivery) => $delivery->attempt_count === 1
+            ? ['state' => WhatsAppDeliveryState::Failed, 'provider_error_code' => '130429']
+            : ['state' => WhatsAppDeliveryState::Uncertain]);
+        $this->runJob($reminder);
+        $firstAttempt = $reminder->refresh()->attempt_id;
+        $this->travel(29)->seconds();
+        $this->reconcile();
+        $this->runJob($reminder);
+        Queue::assertNotPushed(SendWhatsAppMessage::class);
+        $this->assertCount(1, $transport->sent);
+
+        $this->travel(1)->second();
+        $this->reconcile();
+        $this->runQueuedDelivery($reminder);
+        $this->assertSame(WhatsAppDeliveryState::Uncertain, $reminder->refresh()->state);
+        $this->assertNotSame($firstAttempt, $reminder->attempt_id);
+        $deadline = $reminder->uncertain_until;
+        Queue::fake([SendWhatsAppMessage::class]);
+        $this->travelTo($deadline);
+        $this->reconcile();
+        $this->runJob($reminder);
+
+        Queue::assertNotPushed(SendWhatsAppMessage::class);
+        $this->assertCount(2, $transport->sent);
+        $this->assertSame('uncertainty_expired', $reminder->refresh()->terminal_reason);
+        $this->assertTrue($reminder->terminal_at->equalTo($deadline));
+    }
+
+    #[TestWith(['revision', 'appointment_schedule_changed'])]
+    #[TestWith(['service', 'appointment_schedule_changed'])]
+    #[TestWith(['timing', 'appointment_schedule_changed'])]
+    #[TestWith(['recipient', 'reminder_recipient_changed'])]
+    #[TestWith(['sender', 'reminder_sender_changed'])]
+    public function test_reminder_with_a_stale_revision_or_route_cannot_claim_an_attempt(string $change, string $reason): void
+    {
+        config(['whatsapp.customer_reminders.enabled' => true]);
+        $business = Business::factory()->create();
+        $reminder = CustomerReminder::schedule($business);
+        $appointment = $reminder->appointmentAudit->appointment;
+        $transport = $this->fakeReminderTransport();
+        $snapshot = $reminder->appointmentAudit->after_state;
+        match ($change) {
+            'revision' => app(AppendAppointmentAudit::class)->handle(
+                $appointment, 'rescheduled', 'system', 'scheduler', 'internal',
+                array_replace($snapshot, ['starts_at' => $appointment->starts_at->addMinute()->toJSON()]), $snapshot,
+            ),
+            'service' => $appointment->update(['service_id' => Service::factory()->for($business)->create()->id]),
+            'timing' => $appointment->update(['ends_at' => $appointment->ends_at->addMinute()]),
+            'recipient' => $appointment->customer->update(['phone' => '+34687654321']),
+            'sender' => config(['whatsapp.business_phone_number_map' => ['100' => $business->id, '200' => $business->id],
+                'whatsapp.professional_notifications.senders' => [$business->id => '200']]),
+        };
+
+        $this->runJob($reminder);
+
+        $this->assertSame([], $transport->sent);
+        $this->assertSame(0, $reminder->refresh()->attempt_count);
+        $this->assertSame($reason, $reminder->terminal_reason);
+        $this->assertSame('100', $reminder->phone_number_id);
+        $this->assertSame('+34612345678', $reminder->recipient_phone);
+    }
+
+    public function test_current_policy_buffer_and_presentation_changes_do_not_invalidate_the_reminder_snapshot(): void
+    {
+        config(['whatsapp.customer_reminders.enabled' => true]);
+        $business = Business::factory()->create();
+        $reminder = CustomerReminder::schedule($business);
+        $parameters = $reminder->template_parameters;
+        $appointment = $reminder->appointmentAudit->appointment;
+        $snapshot = $reminder->appointmentAudit->after_state;
+        $business->update(['customer_reminders_enabled' => false, 'customer_reminder_minutes' => 20, 'timezone' => 'UTC']);
+        $appointment->professional->update(['display_name' => 'Updated']);
+        $appointment->customer->update(['phone' => '+34 612 345 678']);
+        $appointment->update(['buffer_before_minutes' => 1]);
+        app(AppendAppointmentAudit::class)->handle(
+            $appointment, 'rescheduled', 'system', 'scheduler', 'internal', $snapshot,
+            array_replace($snapshot, ['buffer_before_minutes' => 1]),
+        );
+        $transport = $this->fakeReminderTransport();
+
+        $this->runJob($reminder);
+
+        $this->assertCount(1, $transport->sent);
+        $this->assertSame($parameters, $transport->sent[0]->template_parameters);
+        $this->assertSame(WhatsAppDeliveryState::Accepted, $reminder->refresh()->state);
+    }
+
+    #[TestWith([true, 'appointment_started'])]
+    #[TestWith([false, 'reminder_recipient_changed'])]
+    public function test_final_authorization_rechecks_appointment_start_and_contact_after_the_claim_commits(bool $atStart, string $reason): void
+    {
+        config(['whatsapp.customer_reminders.enabled' => true]);
+        $reminder = CustomerReminder::schedule(Business::factory()->create(), startsInMinutes: 1, leadMinutes: 1);
+        $appointment = $reminder->appointmentAudit->appointment;
+        $transport = $this->fakeReminderTransport();
+        WhatsAppMessageDelivery::updated(function (WhatsAppMessageDelivery $delivery) use ($reminder, $appointment, $atStart): void {
+            if ($delivery->is($reminder) && $delivery->wasChanged('attempt_id')) {
+                DB::afterCommit(function () use ($appointment, $atStart): void {
+                    if ($atStart) {
+                        $this->travelTo($appointment->starts_at);
+                    } else {
+                        $appointment->customer->update(['phone' => null]);
+                    }
+                });
+            }
+        });
+
+        $this->runJob($reminder);
+
+        $this->assertSame([], $transport->sent);
+        $this->assertSame(1, $reminder->refresh()->attempt_count);
+        $this->assertSame($reason, $reminder->terminal_reason);
+        $this->assertNotNull($reminder->attempt_id);
+    }
+
+    private function fakeReminderTransport(?\Closure $respond = null): FakeWhatsAppTransport
+    {
+        $transport = new FakeWhatsAppTransport($respond);
+        $this->app->instance(WhatsAppTransport::class, $transport);
+
+        return $transport;
     }
 
     private function createDelivery(string $message): WhatsAppMessageDelivery

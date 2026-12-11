@@ -6,7 +6,7 @@ use App\Models\WhatsAppMessageDelivery;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 
-final class N8nWhatsAppTransport
+final class N8nWhatsAppTransport implements WhatsAppTransport
 {
     private readonly string $url;
 
@@ -46,7 +46,7 @@ final class N8nWhatsAppTransport
                 'template_language' => $delivery->template_language,
                 'template_parameters' => $delivery->template_parameters,
             ];
-        } else {
+        } elseif ($delivery->source === WhatsAppMessageDelivery::ReactiveSource) {
             $inbound = $delivery->inboundEvent;
             $payload += [
                 'recipient_id' => $inbound->sender_id,
@@ -56,6 +56,8 @@ final class N8nWhatsAppTransport
             if ($inbound->sender_phone !== null) {
                 $payload['recipient_phone'] = $inbound->sender_phone;
             }
+        } else {
+            return $uncertain;
         }
 
         try {
