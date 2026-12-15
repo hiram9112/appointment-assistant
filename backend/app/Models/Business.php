@@ -6,6 +6,8 @@ use Database\Factories\BusinessFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
 
 class Business extends Model
 {
@@ -27,7 +29,34 @@ class Business extends Model
         'arrival_lead_minutes',
         'cancellation_notice_minutes',
         'rescheduling_notice_minutes',
+        'customer_reminders_enabled',
+        'customer_reminder_minutes',
     ];
+
+    protected $attributes = [
+        'customer_reminders_enabled' => false,
+    ];
+
+    protected static function booted(): void
+    {
+        static::saving(function (Business $business): void {
+            $defaults = ['customer_reminders_enabled' => false, 'customer_reminder_minutes' => null];
+            $policy = array_intersect_key($business->getAttributes(), $defaults);
+            if ($policy === array_intersect_key($business->getRawOriginal(), $defaults)) {
+                return;
+            }
+
+            $policy += $defaults;
+            $enabled = in_array($policy['customer_reminders_enabled'], [true, 1, '1'], true);
+            Validator::make($policy, [
+                'customer_reminders_enabled' => ['required', 'boolean'],
+                'customer_reminder_minutes' => [
+                    Rule::requiredIf($enabled || $policy['customer_reminder_minutes'] !== null),
+                    'nullable', 'integer:strict', 'min:1', 'max:2147483647',
+                ],
+            ])->validate();
+        });
+    }
 
     protected function casts(): array
     {
@@ -37,6 +66,8 @@ class Business extends Model
             'arrival_lead_minutes' => 'integer',
             'cancellation_notice_minutes' => 'integer',
             'rescheduling_notice_minutes' => 'integer',
+            'customer_reminders_enabled' => 'boolean',
+            'customer_reminder_minutes' => 'integer',
         ];
     }
 

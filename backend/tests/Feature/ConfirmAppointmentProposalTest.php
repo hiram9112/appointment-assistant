@@ -21,6 +21,10 @@ use App\Application\Conversation\ConversationTurnProcessor;
 use App\Application\Conversation\PrepareAppointmentProposal;
 use App\Application\Conversation\RegisterCustomerTool;
 use App\Application\Customer\ResolveCustomer;
+use App\Application\WhatsApp\SendWhatsAppDelivery;
+use App\Application\WhatsApp\WhatsAppDeliveryReady;
+use App\Application\WhatsApp\WhatsAppDeliveryState;
+use App\Jobs\SendWhatsAppMessage;
 use App\Models\AiTurn;
 use App\Models\Appointment;
 use App\Models\AppointmentAudit;
@@ -33,6 +37,7 @@ use App\Models\Customer;
 use App\Models\Professional;
 use App\Models\ProfessionalAvailabilityInterval;
 use App\Models\Service;
+use App\Models\WhatsAppMessageDelivery;
 use Illuminate\Database\DeadlockException;
 use Illuminate\Database\Events\TransactionRolledBack;
 use Illuminate\Database\QueryException;
@@ -40,10 +45,14 @@ use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Laravel\Ai\Prompts\AgentPrompt;
 use Laravel\Ai\Tools\Request;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class ConfirmAppointmentProposalTest extends TestCase
@@ -78,7 +87,7 @@ class ConfirmAppointmentProposalTest extends TestCase
         $this->customer = Customer::factory()->create();
         ChannelIdentity::factory()->for($this->customer)->create(['external_id' => 'sender']);
         $this->turns = app(AiTurnCoordinator::class);
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '1', 'Quiero una cita');
+        WhatsAppText::accept($this->business, 'sender', '1', 'Quiero una cita');
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
     }
 
@@ -122,17 +131,95 @@ class ConfirmAppointmentProposalTest extends TestCase
         return ['create' => ['create'], 'reschedule' => ['reschedule'], 'cancel' => ['cancel']];
     }
 
+    public function test_proactive_obligations_follow_outer_rollback_and_confirmation_replay_adds_no_rows(): void
+    {
+        $proposal = $this->pending('create');
+        $this->professional->update(['notification_phone' => '+12025550180']);
+        $this->customer->update(['phone' => '+34612345678']);
+        $this->business->update(['customer_reminders_enabled' => true, 'customer_reminder_minutes' => 1440]);
+        config([
+            'whatsapp.business_phone_number_map' => ['100' => $this->business->id],
+            'whatsapp.professional_notifications.senders' => [],
+        ]);
+        Queue::fake([SendWhatsAppMessage::class]);
+        Event::listen(WhatsAppDeliveryReady::class, function (WhatsAppDeliveryReady $event) use ($proposal): void {
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertSame(AppointmentProposalState::Completed, $proposal->fresh()->state);
+            $this->assertSame('created', $proposal->fresh()->result['outcome']);
+            $this->assertSame(AppointmentAudit::sole()->id, WhatsAppMessageDelivery::findOrFail($event->deliveryId)->appointment_audit_id);
+        });
+
+        DB::beginTransaction();
+        try {
+            $this->assertSame('created', $this->invoke(['decision' => 'confirm'])['outcome']);
+            $this->assertDatabaseHas('whatsapp_message_deliveries', ['source' => 'professional']);
+            $this->assertDatabaseHas('whatsapp_message_deliveries', ['source' => 'customer_reminder']);
+            Queue::assertNotPushed(SendWhatsAppMessage::class);
+        } finally {
+            DB::rollBack();
+        }
+
+        $this->assertDatabaseCount('appointments', 0);
+        $this->assertDatabaseCount('appointment_audits', 0);
+        $this->assertDatabaseMissing('whatsapp_message_deliveries', ['source' => 'professional']);
+        $this->assertDatabaseMissing('whatsapp_message_deliveries', ['source' => 'customer_reminder']);
+        $this->assertSame(AppointmentProposalState::Pending, $proposal->fresh()->state);
+        $this->assertNull($proposal->fresh()->result);
+        Queue::assertNotPushed(SendWhatsAppMessage::class);
+
+        $result = DB::transaction(function (): array {
+            $result = $this->invoke(['decision' => 'confirm']);
+            Queue::assertNotPushed(SendWhatsAppMessage::class);
+
+            return $result;
+        });
+        $this->assertSame('created', $result['outcome']);
+        $this->assertSame($result, $this->invoke(['decision' => 'confirm']));
+        $this->assertDatabaseCount('appointments', 1);
+        $this->assertDatabaseCount('appointment_audits', 1);
+        $delivery = WhatsAppMessageDelivery::query()->where('source', 'professional')->sole();
+        $reminder = WhatsAppMessageDelivery::query()->where('source', 'customer_reminder')->sole();
+        $this->assertSame($delivery->appointment_audit_id, $reminder->appointment_audit_id);
+        $this->assertSame('+34612345678', $reminder->recipient_phone);
+        $this->assertSame(WhatsAppDeliveryState::Pending, $reminder->state);
+        Queue::assertPushedOnce(SendWhatsAppMessage::class);
+        Queue::assertPushedOn('whatsapp-delivery', SendWhatsAppMessage::class, ['deliveryId' => $delivery->id]);
+    }
+
+    #[DataProvider('operations')]
+    public function test_terminal_failure_of_the_result_reply_preserves_the_committed_operation_and_audit(string $operation): void
+    {
+        $proposal = $this->pending($operation);
+        $result = $this->invoke(['decision' => 'confirm']);
+        $this->assertSame('completed', $result['status']);
+        $appointment = Appointment::sole()->getAttributes();
+        $audit = AppointmentAudit::sole()->getAttributes();
+        $reply = $this->turns->complete($this->business, $this->claim, 'Resultado de la operación.');
+        $delivery = WhatsAppMessageDelivery::query()->where('assistant_message_id', $reply->id)->sole();
+        config(['whatsapp.outbound_url' => 'https://n8n.example.test/send', 'whatsapp.outbound_token' => 'test-only']);
+        Http::fake(['https://n8n.example.test/send' => Http::response(['status' => 'rejected', 'provider_error_code' => '131047'])]);
+
+        app(SendWhatsAppDelivery::class)->handle($delivery->id);
+
+        $this->assertNotNull($delivery->refresh()->terminal_handled_at);
+        $this->assertNotNull($proposal->conversation->interrupted_at);
+        $this->assertSame($result, $proposal->refresh()->result);
+        $this->assertSame($appointment, Appointment::sole()->getAttributes());
+        $this->assertSame($audit, AppointmentAudit::sole()->getAttributes());
+        $this->assertSame(AiTurnState::Completed, AiTurn::findOrFail($this->claim->turnId)->state);
+    }
+
     #[DataProvider('deliveryDecisions')]
     public function test_exact_duplicate_inbound_delivery_reuses_the_confirming_turn_before_and_after_recovery(bool $declined): void
     {
         $proposal = $this->prepare($declined ? 'cancel' : 'create');
-        $this->turns->complete($this->business, $this->claim, '¿Confirmas la propuesta?');
+        WhatsAppText::deliverReply($this->turns->complete($this->business, $this->claim, '¿Confirmas la propuesta?'));
         $content = $declined ? 'No, gracias' : 'Sí, confirmo';
-        $turn = $this->turns->inbound($this->business, 'whatsapp', 'sender', 'confirmation-delivery', $content);
+        $turn = WhatsAppText::accept($this->business, 'sender', 'confirmation-delivery', $content);
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
         $firstClaim = $this->claim;
 
-        $duplicate = $this->turns->inbound($this->business, 'whatsapp', 'sender', 'confirmation-delivery', $content);
+        $duplicate = WhatsAppText::accept($this->business, 'sender', 'confirmation-delivery', $content);
         $this->assertSame($turn->id, $duplicate->id);
         $this->assertSame($turn->inbound_message_id, $duplicate->inbound_message_id);
         $this->assertSame(AiTurnOutcome::Busy, $this->turns->claimNext($this->business, 'whatsapp', 'sender'));
@@ -142,7 +229,7 @@ class ConfirmAppointmentProposalTest extends TestCase
 
         $this->turns->fail($this->business, $this->claim);
         Carbon::setTestNow(AiTurn::findOrFail($this->claim->turnId)->next_attempt_at);
-        $this->assertSame($turn->id, $this->turns->inbound($this->business, 'whatsapp', 'sender', 'confirmation-delivery', $content)->id);
+        $this->assertSame($turn->id, WhatsAppText::accept($this->business, 'sender', 'confirmation-delivery', $content)->id);
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
         $this->assertSame($firstClaim->turnId, $this->claim->turnId);
         $this->assertNotSame($firstClaim->token, $this->claim->token);
@@ -151,7 +238,7 @@ class ConfirmAppointmentProposalTest extends TestCase
         $this->assertSame($result, $this->invoke(['decision' => 'decline']));
         $this->turns->complete($this->business, $this->claim, 'El resultado guardado.');
 
-        $duplicate = $this->turns->inbound($this->business, 'whatsapp', 'sender', 'confirmation-delivery', $content);
+        $duplicate = WhatsAppText::accept($this->business, 'sender', 'confirmation-delivery', $content);
         $this->assertSame($turn->id, $duplicate->id);
         $this->assertSame(AiTurnState::Completed, $duplicate->state);
         ConversationAgent::fake()->preventStrayPrompts();
@@ -359,12 +446,13 @@ class ConfirmAppointmentProposalTest extends TestCase
     {
         $proposal = $this->prepare('create');
         $this->assertSame('confirmation_required', $this->invoke(['decision' => 'confirm'])['status']);
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', 'early', 'Sí');
+        WhatsAppText::accept($this->business, 'sender', 'early', 'Sí');
         $question = $this->turns->complete($this->business, $this->claim, '¿Confirmas esta cita?');
+        WhatsAppText::deliverReply($question);
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
         $this->assertLessThan($question->id, $this->claim->inboundMessage->id);
         $this->assertSame('confirmation_required', $this->invoke(['decision' => 'confirm'])['status']);
-        $this->assertSame(AppointmentProposalState::Pending, $proposal->fresh()->state);
+        $this->assertSame(AppointmentProposalState::Rejected, $proposal->fresh()->state);
         $this->assertNull($proposal->fresh()->result);
         $this->assertDatabaseCount('appointments', 0);
         $this->assertDatabaseCount('appointment_audits', 0);
@@ -429,7 +517,7 @@ class ConfirmAppointmentProposalTest extends TestCase
     {
         $this->pending('create');
         $this->travel(13)->hours();
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', 'new', 'Sí');
+        WhatsAppText::accept($this->business, 'sender', 'new', 'Sí');
         $this->assertSame('not_authorized', $this->invoke(['decision' => 'confirm'])['status']);
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
         $this->assertSame('no_pending_proposal', $this->invoke(['decision' => 'confirm'])['status']);
@@ -607,13 +695,17 @@ class ConfirmAppointmentProposalTest extends TestCase
         $this->assertSame($this->professional->id, $proposal->payload['professional_id']);
         $this->assertSame($before, $appointment->fresh()->getAttributes());
         $this->assertSame('confirmation_required', $this->invoke(['decision' => 'confirm'])['status']);
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', 'early-noop', 'Sí, antes de la pregunta.');
+        WhatsAppText::accept($this->business, 'sender', 'early-noop', 'Sí, antes de la pregunta.');
         $question = $this->turns->complete($this->business, $this->claim, '¿Confirmas esta propuesta con los mismos datos?');
         $this->assertSame(AppointmentProposalState::Pending, $proposal->fresh()->state);
         $this->assertSame($question->id, $proposal->fresh()->confirmation_request_message_id);
+        WhatsAppText::deliverReply($question);
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
-        $this->assertSame('confirmation_required', $this->invoke(['decision' => 'confirm'])['status']);
+        $fresh = $this->invoke(['decision' => 'confirm']);
+        $this->assertSame('confirmation_required', $fresh['status']);
+        $this->assertSame(AppointmentProposalState::Rejected, $proposal->fresh()->state);
         $this->assertNull($proposal->fresh()->result);
+        $proposal = AppointmentProposal::findOrFail($fresh['fresh_proposal']['proposal_id']);
         $this->assertSame($before, $appointment->fresh()->getAttributes());
         $this->assertDatabaseCount('appointment_audits', 0);
         $this->nextTurn('Sí, confirmo la propuesta presentada.');
@@ -646,7 +738,7 @@ class ConfirmAppointmentProposalTest extends TestCase
         $this->assertSame($result, $proposal->fresh()->result);
         $this->assertSame($before, $appointment->fresh()->getAttributes());
         $this->assertDatabaseCount('appointments', 1);
-        $this->assertDatabaseCount('appointment_proposals', 1);
+        $this->assertDatabaseCount('appointment_proposals', 2);
         $this->assertDatabaseCount('appointment_audits', 0);
     }
 
@@ -720,6 +812,18 @@ class ConfirmAppointmentProposalTest extends TestCase
     public function test_committed_results_reach_processor_before_generation_after_provider_or_assistant_failure(string $operation, string $failure): void
     {
         $proposal = $this->pending($operation);
+        $this->professional->update(['notification_phone' => '+12025550180']);
+        $webhook = 'https://n8n.example.test/professional-send';
+        config([
+            'whatsapp.business_phone_number_map' => ['100' => $this->business->id],
+            'whatsapp.professional_notifications.senders' => [],
+            'whatsapp.professional_notifications.enabled' => true,
+            'whatsapp.outbound_url' => $webhook,
+            'whatsapp.outbound_token' => 'test-only',
+        ]);
+        Queue::fake([SendWhatsAppMessage::class]);
+        Http::preventStrayRequests();
+        Http::fake([$webhook => Http::failedConnection()]);
         $confirmation = 'Yes, please confirm that appointment operation.';
         $this->claim->inboundMessage->update(['content' => $confirmation]);
         $this->turns->fail($this->business, $this->claim);
@@ -745,9 +849,22 @@ class ConfirmAppointmentProposalTest extends TestCase
         } finally {
             ConversationMessage::flushEventListeners();
         }
+        $this->assertIsArray($stored);
         $this->assertSame('completed', $stored['status']);
         $this->assertSame($stored, $proposal->fresh()->result);
         $this->assertSame(AiTurnState::Failed, AiTurn::findOrFail($this->claim->turnId)->state);
+        $notification = WhatsAppMessageDelivery::query()->where('source', WhatsAppMessageDelivery::ProfessionalSource)->sole();
+        $audit = AppointmentAudit::sole();
+        $this->assertSame($audit->id, $notification->appointment_audit_id);
+        $changed = Appointment::sole()->getAttributes();
+        Queue::assertPushed(SendWhatsAppMessage::class, fn (SendWhatsAppMessage $job): bool => $job->deliveryId === $notification->id);
+        app(SendWhatsAppDelivery::class)->handle($notification->id);
+        $this->assertSame(WhatsAppDeliveryState::Uncertain, $notification->refresh()->state);
+        $this->assertSame(1, $notification->attempt_count);
+        $this->assertSame($changed, Appointment::sole()->getAttributes());
+        $this->assertSame($audit->getAttributes(), AppointmentAudit::sole()->getAttributes());
+        $this->assertSame($stored, $proposal->fresh()->result);
+
         Carbon::setTestNow(AiTurn::findOrFail($this->claim->turnId)->next_attempt_at);
         $this->service->update(['name' => 'Changed catalogue', 'active' => false]);
         Appointment::sole()->update(['status' => 'completed']);
@@ -898,8 +1015,8 @@ class ConfirmAppointmentProposalTest extends TestCase
         $otherBusiness = Business::factory()->create();
         $otherCustomer = Customer::factory()->create();
         ChannelIdentity::factory()->for($otherCustomer)->create(['external_id' => 'other']);
-        $this->turns->inbound($otherBusiness, 'whatsapp', 'sender', '1', 'Sí');
-        $this->turns->inbound($this->business, 'whatsapp', 'other', '1', 'Sí');
+        WhatsAppText::accept($otherBusiness, 'sender', '1', 'Sí');
+        WhatsAppText::accept($this->business, 'other', '1', 'Sí');
         foreach ([[$otherBusiness, 'sender'], [$this->business, 'other']] as [$business, $sender]) {
             $this->turns->fail($business, $this->turns->claimNext($business, 'whatsapp', $sender), AiTurnFailure::NonRecoverable);
         }
@@ -911,10 +1028,11 @@ class ConfirmAppointmentProposalTest extends TestCase
             $response = $processor->processNext($business, 'whatsapp', $sender);
             $this->assertInstanceOf(ConversationMessage::class, $response);
             $this->assertSame('No pudimos completar tu solicitud. Puedes volver a intentarlo.', $response->content);
+            WhatsAppText::deliverReply($response);
         }
 
         ChannelIdentity::query()->where('external_id', 'sender')->update(['customer_id' => $this->customer->id]);
-        $later = $this->turns->inbound($this->business, 'whatsapp', 'sender', 'later', 'Sí, otra vez');
+        $later = WhatsAppText::accept($this->business, 'sender', 'later', 'Sí, otra vez');
         $this->turns->fail($this->business, $this->turns->claimNext($this->business, 'whatsapp', 'sender'), AiTurnFailure::NonRecoverable);
         $response = $processor->processNext($this->business, 'whatsapp', 'sender');
         $this->assertSame('No pudimos completar tu solicitud. Puedes volver a intentarlo.', $response->content);
@@ -1054,8 +1172,8 @@ class ConfirmAppointmentProposalTest extends TestCase
 
     private function nextTurn(string $content): void
     {
-        $this->turns->complete($this->business, $this->claim, '¿Confirmas la propuesta?');
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', 'message-'.AiTurn::count(), $content);
+        WhatsAppText::deliverReply($this->turns->complete($this->business, $this->claim, '¿Confirmas la propuesta?'));
+        WhatsAppText::accept($this->business, 'sender', 'message-'.AiTurn::count(), $content);
         $this->claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
     }
 

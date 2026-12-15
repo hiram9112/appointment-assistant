@@ -27,6 +27,8 @@ class BusinessSeeder extends Seeder
             'arrival_lead_minutes' => 5,
             'cancellation_notice_minutes' => 1440,
             'rescheduling_notice_minutes' => 1440,
+            'customer_reminders_enabled' => true,
+            'customer_reminder_minutes' => 1440,
         ]);
 
         $business->operatingHours()->delete();

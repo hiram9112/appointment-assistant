@@ -5,11 +5,12 @@ namespace Tests\Evaluations\ConversationAgent;
 use App\Application\Appointment\CreateAppointment;
 use App\Application\Appointment\GetCustomerAppointments;
 use App\Application\Availability\CalculateAvailability;
-use App\Application\Conversation\AiTurnCoordinator;
 use App\Application\Conversation\AiTurnState;
 use App\Application\Conversation\AppointmentProposalPresentation;
 use App\Application\Conversation\ConversationAgent;
 use App\Application\Conversation\ConversationTurnProcessor;
+use App\Application\WhatsApp\RecordWhatsAppDeliveryStatus;
+use App\Application\WhatsApp\WhatsAppDeliveryLifecycle;
 use App\Models\AiTurn;
 use App\Models\Appointment;
 use App\Models\AppointmentAudit;
@@ -19,6 +20,7 @@ use App\Models\ChannelIdentity;
 use App\Models\Conversation;
 use App\Models\ConversationMessage;
 use App\Models\Customer;
+use App\Models\WhatsAppMessageDelivery;
 use Carbon\CarbonImmutable;
 use DateTimeImmutable;
 use Illuminate\Http\Client\RequestException;
@@ -34,6 +36,7 @@ use Laravel\Ai\Events\ToolFailed;
 use Laravel\Ai\Events\ToolInvoked;
 use Laravel\Ai\Messages\Message;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Throwable;
 
 /** Developer-only live orchestration; PHPUnit exercises this same path with fake provider HTTP. */
@@ -151,10 +154,9 @@ final class AppointmentOperationsEvaluationRunner
             $this->current['fixture_overlay'] = ['competing_appointment_id' => $appointment->id, 'proposal_id' => $proposal->id];
         }
         $this->current['before'] = $this->snapshot();
-        $turns = app(AiTurnCoordinator::class);
         $turn = ($specification['resume'] ?? false) ? $this->lastTurn
             : (($specification['queued'] ?? false) ? $this->queued
-                : $turns->inbound($this->business, 'whatsapp', $sender, (string) $index, $specification['prompt']));
+                : WhatsAppText::accept($this->business, $sender, (string) $index, $specification['prompt']));
         if (! $turn instanceof AiTurn) {
             throw new RuntimeException('evaluation_fixture_mismatch');
         }
@@ -174,10 +176,27 @@ final class AppointmentOperationsEvaluationRunner
             }
             $this->current['injected_interruption'] = $specification['interrupt'];
         }
+        if ($answer instanceof ConversationMessage) {
+            $this->recordSimulatedDelivery($answer);
+        }
         $this->current['after'] = $this->snapshot();
         $this->current['checks'] = $this->checks($turn->fresh(), $answer, $specification);
         $this->current['contract_status'] = in_array(false, $this->current['checks'], true) ? 'fail' : 'pass';
         $this->save();
+    }
+
+    /** The evaluation meters model traffic only. Simulate device delivery without calling n8n or Meta. */
+    private function recordSimulatedDelivery(ConversationMessage $answer): void
+    {
+        $delivery = WhatsAppMessageDelivery::query()->where('assistant_message_id', $answer->id)->sole();
+        $record = app(RecordWhatsAppDeliveryStatus::class);
+        app(WhatsAppDeliveryLifecycle::class)->updateUnderLock($delivery, function (WhatsAppMessageDelivery $locked) use ($record): void {
+            $locked->attempt_id = (string) Str::uuid();
+            $locked->attempt_count = 1;
+            if (! $record->applyEvidence($locked, 'wamid.evaluation-'.$locked->id, 'delivered', now())) {
+                throw new RuntimeException('evaluation_fixture_mismatch');
+            }
+        });
     }
 
     /** Structural contracts only: model wording is always left for Developer review. */
@@ -393,7 +412,7 @@ final class AppointmentOperationsEvaluationRunner
                 'result' => $result, 'persisted_proposal' => $proposal?->structuredDetails()];
             $this->save();
             if (($this->specification['queue_premature'] ?? false) && $this->queued === null && ($result['status'] ?? null) === 'prepared') {
-                $this->queued = app(AiTurnCoordinator::class)->inbound($this->business, 'whatsapp', $sender, 'premature', 'Sí, confirmo antes de recibir la pregunta.');
+                $this->queued = WhatsAppText::accept($this->business, $sender, 'premature', 'Sí, confirmo antes de recibir la pregunta.');
             }
             $fault = $this->specification['interrupt'] ?? null;
             if (($fault === 'after_preparation' && ($result['status'] ?? null) === 'prepared')

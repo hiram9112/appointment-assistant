@@ -30,10 +30,8 @@ final class RegisterCustomerTool implements Tool
 
     public function description(): string
     {
-        return 'Register the current Contact using their first name, at least one surname, and optional contact phone. '
-            .'Omit phone or pass null if declined; phone is not identity proof. '
-            .'Trusted channel identity is supplied by Laravel. Existing Customers are reused without changing their details. '
-            .'Registration needs no Appointment confirmation and does not create an Appointment; continue the current Conversation afterward.';
+        return 'Register with first name and surname. For the optional phone, use only a phone volunteered by the Contact. '
+            .'Omit phone or pass null if declined. Laravel supplies identity. Reuses existing Customers unchanged; does not book an Appointment.';
     }
 
     public function handle(Request $request): string
@@ -49,7 +47,7 @@ final class RegisterCustomerTool implements Tool
                 if ($customer === null) {
                     $registered = $this->register->handle(
                         $request['first_name'] ?? null, $request['last_name'] ?? null, $request['phone'] ?? null,
-                        $conversation->channel, $conversation->sender_identity,
+                        $conversation->channel, $conversation->sender_identity, $this->business->country_code,
                     );
                     $customer = $registered instanceof Customer
                         ? $registered
@@ -86,7 +84,7 @@ final class RegisterCustomerTool implements Tool
         return [
             'first_name' => $schema->string()->max(255)->description("The Contact's first name.")->required(),
             'last_name' => $schema->string()->max(255)->description('At least one surname.')->required(),
-            'phone' => $schema->string()->max(32)->nullable()->description('Optional contact phone with 7–15 digits; omit or use null when not provided.'),
+            'phone' => $schema->string()->max(32)->nullable()->description('Optional national or international contact phone.'),
         ];
     }
 }

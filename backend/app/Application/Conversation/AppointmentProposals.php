@@ -11,6 +11,7 @@ use App\Models\Professional;
 use App\Models\Service;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use LogicException;
 
 final class AppointmentProposals
 {
@@ -99,13 +100,26 @@ final class AppointmentProposals
                 return AppointmentProposalOutcome::ConversationStillCurrent;
             }
 
-            $proposals = $this->activeQuery($conversation->id)->lockForUpdate()->get();
-            foreach ($proposals as $proposal) {
-                $proposal->update(['state' => AppointmentProposalState::Rejected]);
-            }
-
-            return $proposals->count();
+            return self::invalidateUnexecuted([$conversation->id]);
         });
+    }
+
+    /**
+     * The caller holds the participant lock for these Conversations.
+     *
+     * @param  list<int>  $conversationIds
+     */
+    public static function invalidateUnexecuted(array $conversationIds): int
+    {
+        $proposals = AppointmentProposal::query()->whereIn('conversation_id', $conversationIds)
+            ->whereIn('state', [AppointmentProposalState::Prepared, AppointmentProposalState::Pending])->lockForUpdate()->get();
+        foreach ($proposals as $proposal) {
+            if (! $proposal->update(['state' => AppointmentProposalState::Rejected])) {
+                throw new LogicException('The abandoned proposal could not be invalidated.');
+            }
+        }
+
+        return $proposals->count();
     }
 
     private function activeQuery(int $conversationId): Builder

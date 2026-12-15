@@ -19,7 +19,13 @@ class Conversation extends Model
 
     protected function casts(): array
     {
-        return ['last_activity_at' => 'immutable_datetime'];
+        return ['last_activity_at' => 'immutable_datetime', 'interrupted_at' => 'immutable_datetime'];
+    }
+
+    public function isActive(): bool
+    {
+        return $this->interrupted_at === null
+            && $this->last_activity_at->gt(now()->subSeconds((int) config('conversation.inactivity_seconds')));
     }
 
     public function business(): BelongsTo

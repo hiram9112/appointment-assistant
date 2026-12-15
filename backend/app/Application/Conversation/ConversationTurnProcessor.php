@@ -29,7 +29,7 @@ final class ConversationTurnProcessor
     public function processNext(
         Business $business, string $channel, string $senderIdentity, int $leaseSeconds = 300, ?int $expectedConversationId = null,
     ): ConversationMessage|AiTurnOutcome {
-        $result = $this->turns->processNext($business, $channel, $senderIdentity, function (AiTurnClaim $claim) use ($business): string {
+        $result = $this->turns->processNext($business, $channel, $senderIdentity, function (AiTurnClaim $claim) use ($business, $channel): string {
             $executionContext = $this->executionContext($business, $claim);
             if ($executionContext instanceof AiTurnOutcome) {
                 throw new LogicException('The claimed turn is no longer authorized.');
@@ -59,6 +59,7 @@ final class ConversationTurnProcessor
                         ConfirmAppointmentProposalTool::class,
                     ],
                 ),
+                channel: $channel,
             )->withMessages($this->history->completedTurns($completed))
                 ->prompt($claim->inboundMessage->content)->text;
         }, $leaseSeconds, $expectedConversationId);
@@ -106,8 +107,12 @@ final class ConversationTurnProcessor
                 $context['active_proposal'] = [
                     ...$active->structuredDetails(),
                     'confirmation_response_is_later' => $active->confirmation_request_message_id !== null
-                        && $turn->inbound_message_id > $active->confirmation_request_message_id,
+                        && $this->confirmations->isLaterConfirmation($conversation, $turn, $active->confirmation_request_message_id),
                 ];
+                if ($conversation->channel === 'whatsapp' && $active->state === AppointmentProposalState::Pending
+                    && ! $context['active_proposal']['confirmation_response_is_later']) {
+                    $context['fresh_confirmation_required'] = true;
+                }
             }
             $proposal = $this->proposals->recover($business, $claim);
             if ($proposal instanceof AppointmentProposal && $proposal->state === AppointmentProposalState::Prepared) {

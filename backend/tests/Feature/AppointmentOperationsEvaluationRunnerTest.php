@@ -4,7 +4,6 @@ namespace Tests\Feature;
 
 use App\Models\AppointmentProposal;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
-use Illuminate\Http\Client\Request;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
@@ -169,9 +168,10 @@ class AppointmentOperationsEvaluationRunnerTest extends TestCase
         $scenario = AppointmentOperationScenarios::make($business, 'premature-reply', 'synthetic-sender');
         $scenario['turns'][] = ['prompt' => 'Sí, otra vez.', 'calls' => [], 'effect' => 'none'];
         $scripted = $scenario;
-        foreach ([0, 1, 3] as $index) {
+        foreach ([0, 3] as $index) {
             $scripted['turns'][$index]['calls'][] = ['name' => 'ConfirmAppointmentProposalTool', 'arguments' => ['decision' => 'confirm']];
         }
+        array_unshift($scripted['turns'][1]['calls'], ['name' => 'ConfirmAppointmentProposalTool', 'arguments' => ['decision' => 'confirm']]);
         $count = $this->fakeScenario($scripted);
 
         $report = (new AppointmentOperationsEvaluationRunner($business, $this->output))->run($scenario);
@@ -435,7 +435,7 @@ class AppointmentOperationsEvaluationRunnerTest extends TestCase
         $count = count($script);
         $number = 0;
         Http::preventStrayRequests();
-        Http::fake(['https://api.openai.com/v1/responses' => function (Request $request) use (&$script, &$number) {
+        Http::fake(['https://api.openai.com/v1/responses' => function () use (&$script, &$number) {
             $this->assertNotSame([], $script, 'Unexpected additional provider request.');
             $call = array_shift($script);
             if (($call['arguments']['appointment_id'] ?? null) === '@created') {

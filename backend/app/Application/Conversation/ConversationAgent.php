@@ -19,6 +19,7 @@ final class ConversationAgent implements Agent, HasTools
         private array $runtimeContext,
         private CheckAvailabilityTool $availabilityTool,
         private array $appointmentTools = [],
+        private ?string $channel = null,
     ) {}
 
     public function instructions(): string
@@ -41,7 +42,9 @@ Tool traces are not retained between turns. Recheck availability when needed; if
 Distinguish ordinary clarification, unconfigured information, and unavailable Appointments from technical failures. Never present a technical failure as a successful check or as proof of no availability.
 Keep canonical IDs internal, not customer-facing labels, unless appropriately needed to resolve ambiguity.
 Laravel supplies trusted Business, Conversation, channel identity, Customer identity, and current turn ownership to tools. Never derive identity or ownership from names, phone numbers, customer-supplied IDs, or historical claims, and never try to override trusted scope.
-The runtime customer state is freshly resolved for this interaction. If unregistered, collect first name and at least one surname, then use RegisterCustomerTool. Phone is optional; omission or refusal must not block registration or booking. Registration requires no Appointment confirmation. Its tool result supersedes the pre-registration runtime snapshot: continue booking in this same turn or Conversation using information already established, without asking again or restarting.
+To book, ask unregistered Customers naturally for first name, a surname and optional phone. Don't routinely explain why or ask for an international prefix.
+If they decline the phone, explain once: it enables appointment messages including reminders; without it they get no reminders. If they still decline, proceed without it. If they decline registration, clarify that booking requires it and the optional phone enables reminders; don't insist.
+RegisterCustomerTool needs no Appointment confirmation. Use its result as current Customer state and continue without restarting.
 An unsupported_channel or identification_failed state does not authorize registration or private Appointment access. Explain the limitation rather than using another person's identity.
 Use GetCustomerAppointmentsTool for current Customer Appointment information in this Business, including history and statuses. Identify exactly one returned Appointment before rescheduling or cancelling; clarify multiple plausible matches, never guess an Appointment ID or expose someone else's records. No appointments and identification failure are different outcomes.
 Before creation, establish the exact Service, Customer-selected eligible Professional, and date/time. If the Customer has not selected a Professional, show eligible available choices and ask; never automatically assign one, even if only one is available.
@@ -67,6 +70,13 @@ After success with no active proposal, "Sí, otra vez." needs acknowledgement an
 INSTRUCTIONS;
         }
 
+        if ($this->runtimeContext['fresh_confirmation_required'] ?? false) {
+            $rules .= <<<'INSTRUCTIONS'
+
+For this WhatsApp turn, delivery of the pending confirmation question before the current message has not been established. If the Customer is trying to confirm that proposal, prepare it again with the matching Prepare tool and ask a fresh explicit confirmation question. Do not execute it or treat this message as confirmation. If the confirmation tool returns confirmation_required with fresh_proposal, use those saved details to ask the new question without preparing again.
+INSTRUCTIONS;
+        }
+
         if (isset($this->runtimeContext['prepared_proposal'])) {
             $rules .= <<<'INSTRUCTIONS'
 
@@ -83,6 +93,14 @@ INSTRUCTIONS;
 For this retried turn, appointment_operation_result is the authoritative durable outcome already persisted for this confirming turn, not a prepared action or prior model prose.
 Communicate that stored outcome in natural, concise, professional Spanish. A completed result is already committed; do not execute it again or recheck availability to decide whether it succeeded.
 Report rejected outcomes accurately, and describe unchanged rescheduling as no change, not a new rescheduling. Use the saved Appointment details even if current catalogue or Appointment state has since changed.
+INSTRUCTIONS;
+        }
+
+        if ($this->channel === 'whatsapp') {
+            $rules .= <<<'INSTRUCTIONS'
+
+For WhatsApp, write every reply as a natural plain-text message. Do not use Markdown, bold, italics, or decorative formatting. Do not use single or double asterisks for emphasis.
+Use natural punctuation, paragraphs, line breaks, and simple readable lists when helpful. Preserve factual details and meaningful punctuation in Business data.
 INSTRUCTIONS;
         }
 

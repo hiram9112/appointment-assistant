@@ -9,7 +9,10 @@ use Illuminate\Support\Facades\DB;
 
 final class RecordAppointmentAttendance
 {
-    public function __construct(private AppendAppointmentAudit $audit) {}
+    public function __construct(
+        private AppendAppointmentAudit $audit,
+        private RecordCustomerReminders $reminders,
+    ) {}
 
     /** Actor and source identify a trusted application caller; they do not authorize it. */
     public function handle(Business $business, ?int $appointmentId, string $outcome, string $actorType, string $actorId, string $source): Appointment|RecordAppointmentAttendanceOutcome
@@ -36,7 +39,8 @@ final class RecordAppointmentAttendance
             $appointment->status = $outcome;
             $appointment->save();
             $appointment->refresh();
-            $this->audit->handle($appointment, $outcome, $actorType, $actorId, $source, $before, $this->snapshot($appointment), false, $operationTime);
+            $audit = $this->audit->handle($appointment, $outcome, $actorType, $actorId, $source, $before, $this->snapshot($appointment), false, $operationTime);
+            $this->reminders->handle($business, $audit, $operationTime);
 
             return $appointment;
         }, attempts: 3);

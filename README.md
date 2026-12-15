@@ -173,7 +173,15 @@ pnpm lint
 pnpm build
 ```
 
-GitHub Actions ejecuta la validación del backend y de `public-web` en cada `push` y `pull request`.
+n8n (desde la raíz del repositorio, con Node.js 24):
+
+```bash
+node --test integrations/n8n/workflows.test.cjs
+```
+
+Consulta la [verificación de n8n](integrations/n8n/README.md#verification) para saber qué cubre la suite y cuándo ejecutarla en local.
+
+GitHub Actions ejecuta la validación del backend, de `public-web` y de n8n en cada `push` y `pull request`.
 
 ## Coding agents
 

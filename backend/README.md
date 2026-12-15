@@ -100,26 +100,34 @@ Start the Laravel development server from `backend/`:
 php artisan serve
 ```
 
-### Conversation worker and scheduler
+### Redis workers and scheduler
 
-After running the backend migrations, start one worker and one scheduler in
-separate terminals from `backend/`:
+After running the backend migrations, start these processes in separate
+terminals from `backend/`:
 
 ```bash
-composer dev:worker     # php artisan queue:work redis --timeout=240 --tries=1
-composer dev:scheduler  # php artisan schedule:work
+composer dev:worker          # Conversation queue (default unless REDIS_QUEUE is set)
+composer dev:whatsapp-worker # whatsapp-delivery queue
+composer dev:scheduler       # Both reconciliation tasks
 ```
 
+For WhatsApp, run both workers and follow the [n8n runbook](../integrations/n8n/README.md#local-development-runtime)
+to configure the workflows and development HTTPS tunnel.
+The [S13 runtime approval](../docs/plans/v1/slices/S13-whatsapp-transport.md#local-runtime-verification)
+covers this development setup and the reconciliation, timeout, claim and retry
+settings below.
+
 The CLI PHP runtime needs `pdo_pgsql`, `redis`, and `pcntl`. Use the same `.env`
-for inbound processing, the worker, and the scheduler. Keep
+for inbound processing, the workers, and the scheduler. Keep
 `QUEUE_CONNECTION=redis` and `CACHE_STORE=redis`, and point `DB_*`, `REDIS_HOST`
 and `REDIS_PORT` at the local Compose services. If you set `REDIS_QUEUE`,
-dispatchers and the worker must use the same queue name. For live generation,
-set `OPENAI_API_KEY` with `AI_PROVIDER=openai`; automated tests fake the provider.
+use a name distinct from `whatsapp-delivery` and use the same value across the
+backend processes. For live generation, set `OPENAI_API_KEY` with
+`AI_PROVIDER=openai`; automated tests fake the provider.
 After changing `.env` or backend code, clear any cached configuration
-(`php artisan config:clear`) and restart the worker and scheduler processes.
+(`php artisan config:clear`) and restart the workers and scheduler.
 
-| Runtime boundary | Default |
+| Conversation runtime boundary | Default |
 | --- | --- |
 | AI SDK timeout per provider request | 60 seconds |
 | Entire conversation Job and local worker timeout | 240 seconds |
@@ -144,12 +152,39 @@ Normal processing stops at exhaustion. Finalization can accept a deterministic
 reply from the turn's verified Appointment result, or a neutral reply if there
 is no result. Finalization does not call the model.
 
+### WhatsApp delivery timings
+
+| WhatsApp runtime boundary | Default |
+| --- | --- |
+| n8n HTTP Request to Meta Graph API | 20 seconds; one request per authorized attempt |
+| Laravel HTTP request to n8n | 10 seconds to connect, 30 seconds total; no HTTP retry |
+| Delivery Job and dedicated worker timeout | 240 seconds; one execution per Job payload |
+| Shared Redis reservation (`REDIS_QUEUE_RETRY_AFTER`) | 270 seconds |
+| PostgreSQL delivery claim lease | 300 seconds |
+| `WHATSAPP_DELIVERY_MAX_ATTEMPTS` | 3, including the initial attempt |
+| `WHATSAPP_DELIVERY_RETRY_DELAYS_SECONDS` | 30 seconds, then 120 seconds after a proven temporary rejection |
+| `WHATSAPP_DELIVERY_UNCERTAINTY_SECONDS` | 180 seconds from entry into `uncertain`; no automatic resend |
+| `WHATSAPP_DELIVERY_RECONCILIATION_BATCH_SIZE` | Up to 100 records per reconciliation phase, every 30 seconds |
+
+Keep the Graph request and n8n/proxy overhead within Laravel's 30-second HTTP
+budget. The local outbound limits are `20 < 30 < 240 < 270 < 300` seconds:
+Graph request, Laravel HTTP, Job/worker, Redis reservation, then delivery
+claim. Verify the deployed proxy and n8n return path fit that budget and do not
+automatically retry the outbound POST. The scheduler requeues eligible work
+from PostgreSQL; an expired `sending` claim becomes `uncertain` even if the
+worker may have stopped before calling n8n. The next eligible scan applies
+the persisted retry or uncertainty deadline; the deadlines do not guarantee
+an exact dispatch time.
+
 ### Inspect and troubleshoot recovery
 
-From `backend/`, use `php artisan schedule:list` to check the schedule and
-`php artisan schedule:run` to run one due tick. Keep the worker running to
-consume the queued work. `php artisan queue:failed` lists failed Laravel Job
-deliveries; the authoritative turn state and attempt budget are in `ai_turns`.
+From `backend/`, `php artisan schedule:list` should show `conversation:reconcile`
+every minute and `whatsapp:delivery:reconcile` every 30 seconds. When run
+manually, `php artisan schedule:run` keeps running through the current minute
+to handle the sub-minute repeat. Keep the workers running to consume the
+queued work. `php artisan queue:failed` lists failed Laravel Job deliveries;
+inspect `ai_turns` or `whatsapp_message_deliveries` for the durable state and
+attempt budget.
 
 Inspect a turn in the relevant PostgreSQL database. For the local development
 database, run `docker compose exec postgres psql -U appointment_assistant -d appointment_assistant`
@@ -183,6 +218,140 @@ WHERE id = 123;
 Use scheduled reconciliation for recovery; resetting attempt counts, editing
 claims, or replaying Appointment writes can bypass safeguards.
 
+### Inspect WhatsApp incidents and resume a suspended integration
+
+Use the PostgreSQL connection for the affected backend. This query shows the
+original incident, whether Conversation interruption has committed, and the
+authoritative Appointment outcome when the failed reply belongs to a confirming
+turn. To inspect an active delivery or correlate an n8n execution, replace the
+`WHERE` clause with a filter on `d.id`, `d.attempt_id` or `d.provider_message_id`.
+The query does not expose message text or participant identifiers.
+
+```sql
+SELECT d.id AS delivery_id, e.business_id, e.phone_number_id, e.conversation_id,
+       d.ai_turn_id, d.attempt_id, d.provider_message_id, d.state, d.attempt_count,
+       d.claimed_until, d.next_attempt_at, d.uncertain_until, d.accepted_at,
+       d.provider_error_code, d.terminal_reason,
+       d.terminal_at, d.terminal_handled_at, d.delivered_at,
+       CASE
+           WHEN outcome.id IS NOT NULL THEN 'appointment_result'
+           WHEN request.id IS NOT NULL THEN 'confirmation_request'
+           WHEN d.ai_turn_id IS NULL THEN 'unsupported_message_reply'
+           ELSE 'informational_reply'
+       END AS reply_kind,
+       outcome.result->>'outcome' AS appointment_outcome,
+       outcome.result->'appointment'->>'id' AS appointment_id
+FROM whatsapp_message_deliveries AS d
+JOIN whatsapp_inbound_events AS e ON e.id = d.inbound_event_id
+LEFT JOIN appointment_proposals AS outcome ON outcome.confirming_turn_id = d.ai_turn_id
+LEFT JOIN appointment_proposals AS request ON request.confirmation_request_message_id = d.assistant_message_id
+WHERE d.terminal_at IS NOT NULL AND d.terminal_reason <> 'conversation_interrupted'
+ORDER BY d.terminal_at DESC, d.id DESC
+LIMIT 100;
+```
+
+An empty `terminal_handled_at` means scheduled reconciliation still needs to
+finish the interruption. `uncertainty_expired` means the provider outcome was
+unknown at the deadline. Later provider evidence can update the delivery state
+and timestamps; the original incident and interruption remain recorded.
+If an Appointment committed before its reply could be saved, inspect
+`appointment_proposals.result` for the affected Conversation. That result is
+the recorded outcome of the confirming turn.
+
+For pending work, verify the `whatsapp-delivery` worker and the 30-second
+schedule. For a failed inbound forwarding execution, use the [n8n replay
+procedure](../integrations/n8n/README.md#replay-a-failed-inbound-execution).
+Outage recovery for outbound sends uses the PostgreSQL state and scheduled
+reconciliation; never replay an outbound execution from n8n.
+
+Correlated Meta errors `190`, `131031`, and `133010` on Customer replies
+suspend work for the corresponding phone-number ID. Inspect the active
+suspensions and their triggering deliveries:
+
+```sql
+SELECT phone_number_id, delivery_id, provider_error_code, suspended_at
+FROM whatsapp_channel_suspensions
+ORDER BY suspended_at DESC;
+```
+
+Repair and verify the provider credentials, account, or phone-number
+configuration before resuming.
+See the [Meta credential diagnosis and replacement procedure](../integrations/n8n/README.md#meta-system-user-access-token).
+**[Developer]** From `backend/`, using the affected environment, run:
+
+```bash
+php artisan whatsapp:resume '<phone_number_id>' --no-interaction
+```
+
+The next scheduler ticks recover eligible work for that phone number. Work
+already closed by an interruption is not replayed; a new inbound message can
+start a fresh Conversation.
+
+### Inspect Professional WhatsApp notifications
+
+Keep `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false` until the Developer
+deploys the template-capable n8n workflow, verifies the approved templates,
+and configures authorized recipients. While disabled, Laravel still records
+notification obligations but does not authorize sends.
+
+Use the Appointment ID to inspect its notification history in PostgreSQL:
+
+```sql
+SELECT d.id AS delivery_id, a.id AS audit_id, a.action, d.professional_id,
+       d.phone_number_id, d.template_name, d.template_language, d.state,
+       d.attempt_count, d.attempt_id, d.provider_message_id, d.claimed_until,
+       d.next_attempt_at, d.uncertain_until, d.accepted_at, d.delivered_at,
+       d.provider_error_code, d.terminal_reason, d.terminal_at
+FROM whatsapp_message_deliveries AS d
+JOIN appointment_audits AS a ON a.id = d.appointment_audit_id
+WHERE d.source = 'professional' AND a.appointment_id = 123
+ORDER BY a.id, d.professional_id;
+```
+
+`accepted_at` records provider acceptance; `delivered_at` records confirmed
+delivery evidence. Pending rows can be waiting on an earlier unresolved
+row for the same Appointment and Professional, or on an existing sender
+suspension. The existing reconciler picks up eligible successors and retries.
+Terminal records are not replayed by correcting configuration, and later
+provider evidence may update the outcome while preserving the terminal reason.
+`terminal_handled_at` is for Customer Conversation interruption and does not
+apply here. For authorized investigations, the exact outbound destination and
+body parameters are stored in `recipient_phone` and `template_parameters`;
+those fields contain personal information.
+
+### Review legacy proactive template deliveries before enabling sends
+
+Keep `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false` and
+`WHATSAPP_CUSTOMER_REMINDERS_ENABLED=false`. After deploying the updated
+backend in each environment, check for deliveries that still have the
+previous `es` language snapshot. The send path forwards the stored
+language unchanged, including on retries.
+
+```sql
+SELECT id, source, appointment_audit_id, professional_id, scheduled_at,
+       state, attempt_count, attempt_id, next_attempt_at, claimed_until,
+       uncertain_until, provider_message_id, accepted_at, delivered_at,
+       terminal_at, terminal_reason
+FROM whatsapp_message_deliveries
+WHERE source IN ('professional', 'customer_reminder') AND template_language = 'es'
+ORDER BY source, appointment_audit_id, id;
+```
+
+Keep the original snapshot, attempt history and provider evidence. Leave
+accepted, delivered and terminal rows alone. Let in-flight or uncertain
+attempts resolve through callbacks or normal reconciliation; never replay
+them. Before enabling the relevant gate, obtain Developer approval to
+record a terminal disposition for remaining rows that were never attempted
+or are retryable after a confirmed rejection. Recheck the state under a
+row lock and record the reason in the delivery lifecycle metadata only.
+Repeat the inventory before enabling sends. An unresolved Professional row
+can block later notifications for the same Appointment and Professional.
+
+There is no supported replacement for the same audit and Professional, or
+for the same reminder audit. New Appointment changes generate `es_ES`
+snapshots under the normal eligibility rules. Reminders for obsolete
+schedules or Appointments that have already started are not sent.
+
 ## Tests
 
 Run the backend test suite:
@@ -190,6 +359,9 @@ Run the backend test suite:
 ```bash
 composer test
 ```
+
+If Composer stops the suite at its process timeout, run
+`COMPOSER_PROCESS_TIMEOUT=0 composer test`.
 
 Tests must use a dedicated testing database rather than the development database.
 Concurrent test runs need separate databases because the tests rebuild the schema.
@@ -202,6 +374,12 @@ vendor/bin/phpunit --filter='test_scheduler_(recovers_|exhausts_failed_generatio
 
 The crash tests start and terminate actual Redis workers on isolated test queues
 and advance the test clock to lease expiry without waiting in real time.
+
+Run the S13 runtime test on its own with
+`vendor/bin/phpunit tests/Feature/WhatsAppRuntimeTest.php`. It exercises both
+Redis queues and the sub-minute scheduler against PostgreSQL with faked AI
+and n8n responses, including an ambiguous send and duplicate replay after a
+committed Appointment cancellation.
 
 ### Conversation retry lifecycle
 

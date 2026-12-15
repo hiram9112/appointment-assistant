@@ -12,6 +12,8 @@ use App\Models\AppointmentProposal;
 use App\Models\Business;
 use App\Models\Conversation;
 use App\Models\Customer;
+use App\Models\WhatsAppInboundEvent;
+use App\Models\WhatsAppMessageDelivery;
 use DateTimeImmutable;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -24,6 +26,7 @@ final class ConfirmAppointmentProposal
         private CreateAppointment $create,
         private RescheduleAppointment $reschedule,
         private CancelAppointment $cancel,
+        private AppointmentProposals $proposals,
     ) {}
 
     /** The decision is model-interpreted; all operation parameters come from persistence.
@@ -31,7 +34,7 @@ final class ConfirmAppointmentProposal
      */
     public function handle(Business $business, AiTurnClaim $claim, bool $confirmed): array
     {
-        $result = $this->turns->withOwnership($business, $claim, function (AiTurn $turn, Conversation $conversation) use ($business, $confirmed): array {
+        $result = $this->turns->withOwnership($business, $claim, function (AiTurn $turn, Conversation $conversation) use ($business, $claim, $confirmed): array {
             $customer = $this->customer($conversation);
             if ($customer === null) {
                 return ['status' => 'identification_failed'];
@@ -52,7 +55,18 @@ final class ConfirmAppointmentProposal
             if ($proposal->state !== AppointmentProposalState::Pending || $request === null
                 || $request->role !== 'assistant' || $request->conversation_id !== $conversation->id
                 || $origin->state !== AiTurnState::Completed || $origin->assistant_message_id !== $request->id
-                || $turn->inboundMessage->role !== 'user' || $turn->inbound_message_id <= $request->id) {
+                || $turn->inboundMessage->role !== 'user') {
+                return ['status' => 'confirmation_required'];
+            }
+            if ($turn->inbound_message_id <= $request->id
+                || ($confirmed && ! $this->isLaterConfirmation($conversation, $turn, $request->id))) {
+                if ($confirmed && $conversation->channel === 'whatsapp') {
+                    $fresh = $this->proposals->prepare($business, $claim, $proposal->canonicalPayload(), $proposal->canonicalPresentation());
+                    if ($fresh instanceof AppointmentProposal) {
+                        return ['status' => 'confirmation_required', 'fresh_proposal' => $fresh->structuredDetails()];
+                    }
+                }
+
                 return ['status' => 'confirmation_required'];
             }
 
@@ -108,6 +122,21 @@ final class ConfirmAppointmentProposal
         });
 
         return $result instanceof AiTurnOutcome ? ['status' => 'not_authorized', 'reason' => $result->name] : $result;
+    }
+
+    /** Called under the same participant lock used for inbound acceptance and delivery evidence. */
+    public function isLaterConfirmation(Conversation $conversation, AiTurn $turn, int $requestId): bool
+    {
+        if ($turn->inbound_message_id <= $requestId) {
+            return false;
+        }
+
+        return $conversation->channel !== 'whatsapp'
+            || (WhatsAppInboundEvent::query()->whereKey($turn->inbound_message_id)->where('conversation_id', $conversation->id)->exists()
+                && WhatsAppMessageDelivery::query()->where('assistant_message_id', $requestId)
+                    ->whereRelation('inboundEvent', 'conversation_id', $conversation->id)
+                    ->whereNull('terminal_at')->whereNotNull('delivered_at')
+                    ->where('delivery_evidence_order', '<', $turn->inbound_message_id)->exists());
     }
 
     /** Recover only this confirming turn, before another provider attempt.

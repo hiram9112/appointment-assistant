@@ -39,6 +39,7 @@ use Laravel\Ai\Exceptions\RateLimitedException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class AiTurnRetryLifecycleTest extends TestCase
@@ -129,6 +130,7 @@ class AiTurnRetryLifecycleTest extends TestCase
     public function test_process_interruptions_count_and_expired_last_claim_requires_finalization_without_more_generation(): void
     {
         $turn = $this->inbound('1');
+        $old = null;
         for ($attempt = 1; $attempt <= 3; $attempt++) {
             $old = $this->claim();
             $this->assertSame($attempt, $turn->fresh()->attempt_count);
@@ -138,6 +140,7 @@ class AiTurnRetryLifecycleTest extends TestCase
         }
         $this->assertSame(AiTurnOutcome::FailureResolutionPending, $this->claim());
         $this->assertSame(AiTurnFailureReason::ClaimExpired, $turn->fresh()->failure_reason);
+        $this->assertInstanceOf(AiTurnClaim::class, $old);
         $this->assertSame(AiTurnOutcome::StaleAttempt, $this->turns->complete($this->business, $old, 'obsolete'));
         $this->assertSame(AiTurnOutcome::StaleAttempt, $this->turns->fail($this->business, $old));
         $this->assertSame(3, $turn->fresh()->attempt_count);
@@ -509,11 +512,11 @@ class AiTurnRetryLifecycleTest extends TestCase
         $appointment = Appointment::factory()->for($service)->for($professional)->for($customer)->create([
             'status' => 'confirmed', 'starts_at' => '2030-02-01 10:00 UTC', 'ends_at' => '2030-02-01 11:00 UTC',
         ]);
-        $this->turns->inbound($this->business, 'whatsapp', 'sender', '1', 'Cancel');
+        WhatsAppText::accept($this->business, 'sender', '1', 'Cancel');
         $claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
         $prepared = app(PrepareAppointmentProposal::class)->handle($this->business, $claim, AppointmentProposalOperation::Cancel, ['appointment_id' => $appointment->id]);
-        $this->turns->complete($this->business, $claim, 'Confirm cancellation?');
-        $confirming = $this->turns->inbound($this->business, 'whatsapp', 'sender', '2', 'Yes');
+        WhatsAppText::deliverReply($this->turns->complete($this->business, $claim, 'Confirm cancellation?'));
+        $confirming = WhatsAppText::accept($this->business, 'sender', '2', 'Yes');
         $claim = $this->turns->claimNext($this->business, 'whatsapp', 'sender');
         $result = app(ConfirmAppointmentProposal::class)->handle($this->business, $claim, true);
         $this->assertSame('cancelled', $result['outcome']);

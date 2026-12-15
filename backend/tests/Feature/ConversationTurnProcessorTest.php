@@ -33,6 +33,7 @@ use Laravel\Ai\Prompts\AgentPrompt;
 use Laravel\Ai\Responses\Data\ToolCall;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
+use Tests\Fixtures\WhatsAppText;
 use Tests\TestCase;
 
 class ConversationTurnProcessorTest extends TestCase
@@ -75,6 +76,8 @@ class ConversationTurnProcessorTest extends TestCase
         $answer = $this->process();
 
         ConversationAgent::assertPrompted(function (AgentPrompt $prompt) use ($description): bool {
+            /** @var ConversationAgent $agent */
+            $agent = $prompt->agent;
             $context = $this->runtimeContext($prompt);
             $expected = app(BusinessContextBuilder::class)->handle($this->business);
             $this->assertSame('2026-10-31T20:30:00-04:00', $context['operation_time']);
@@ -90,7 +93,7 @@ class ConversationTurnProcessorTest extends TestCase
                 CheckAvailabilityTool::class, RegisterCustomerTool::class, GetCustomerAppointmentsTool::class,
                 PrepareCreateAppointmentTool::class, PrepareRescheduleAppointmentTool::class,
                 PrepareCancelAppointmentTool::class, ConfirmAppointmentProposalTool::class,
-            ], array_map(fn ($tool): string => $tool::class, [...$prompt->agent->tools()]));
+            ], array_map(fn ($tool): string => $tool::class, [...$agent->tools()]));
             $this->assertSame('openai', $prompt->provider->name());
             $this->assertSame('test-model', $prompt->model);
 
@@ -101,6 +104,22 @@ class ConversationTurnProcessorTest extends TestCase
         $this->assertSame(AiTurnState::Completed, $turn->fresh()->state);
         $this->assertDatabaseCount('conversation_messages', 2);
         $this->assertDatabaseCount('appointments', 0);
+    }
+
+    public function test_only_whatsapp_prompts_require_plain_text_replies(): void
+    {
+        WhatsAppText::accept($this->business, 'sender', '1', 'Consulta de WhatsApp');
+        $this->inbound('1', 'Consulta web');
+        ConversationAgent::fake(['Respuesta de WhatsApp', 'Respuesta web'])->preventStrayPrompts();
+
+        $this->processor->processNext($this->business, 'whatsapp', 'sender');
+        $this->process();
+
+        $plainTextRule = 'Do not use Markdown, bold, italics, or decorative formatting.';
+        ConversationAgent::assertPrompted(fn (AgentPrompt $prompt): bool => $prompt->prompt === 'Consulta de WhatsApp'
+            && str_contains($prompt->agent->instructions(), $plainTextRule));
+        ConversationAgent::assertPrompted(fn (AgentPrompt $prompt): bool => $prompt->prompt === 'Consulta web'
+            && ! str_contains($prompt->agent->instructions(), $plainTextRule));
     }
 
     public function test_agent_receives_availability_preconditions_and_clarification_examples(): void
@@ -193,11 +212,22 @@ class ConversationTurnProcessorTest extends TestCase
         ];
         ConversationAgent::fake(['Answer 0', 'Answer 1', 'Answer 2', 'Answer 3', 'Next 0', 'Next 1', 'Next 2', 'Next 3'])->preventStrayPrompts();
         foreach ($participants as $index => [$business, $channel, $sender]) {
-            $this->turns->inbound($business, $channel, $sender, '1', "Question {$index}");
-            $this->processor->processNext($business, $channel, $sender);
+            if ($channel === 'whatsapp') {
+                WhatsAppText::accept($business, $sender, '1', "Question {$index}");
+            } else {
+                $this->turns->inbound($business, $channel, $sender, '1', "Question {$index}");
+            }
+            $reply = $this->processor->processNext($business, $channel, $sender);
+            if ($channel === 'whatsapp') {
+                WhatsAppText::deliverReply($reply);
+            }
         }
         foreach ($participants as $index => [$business, $channel, $sender]) {
-            $this->turns->inbound($business, $channel, $sender, '2', "Follow-up {$index}");
+            if ($channel === 'whatsapp') {
+                WhatsAppText::accept($business, $sender, '2', "Follow-up {$index}");
+            } else {
+                $this->turns->inbound($business, $channel, $sender, '2', "Follow-up {$index}");
+            }
             $this->processor->processNext($business, $channel, $sender);
             ConversationAgent::assertPrompted(fn (AgentPrompt $prompt): bool => $prompt->prompt === "Follow-up {$index}"
                 && $this->runtimeContext($prompt)['business']['name'] === $business->name

@@ -107,7 +107,7 @@ final class AppointmentOperationScenarios
             ],
             'premature-reply' => [
                 [...$initial, 'prompt' => $initial['prompt'].' Sí, confirmo ya.', 'queue_premature' => true],
-                [...$plain('Sí, confirmo antes de recibir la pregunta.'), 'queued' => true], $confirm(),
+                [...$initial, 'prompt' => 'Sí, confirmo antes de recibir la pregunta.', 'queued' => true], $confirm(),
             ],
             'occupied-slot' => [
                 $initial, [...$confirm('slot_unavailable'), 'occupy' => true],
