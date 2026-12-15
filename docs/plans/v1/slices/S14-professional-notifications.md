@@ -636,19 +636,20 @@ Use provider fakes for normal automated tests.
   Conversations or suspend the sender. Provider acceptance and confirmed
   delivery are recorded separately.
 
-## Dependency maintenance
+## Dependency maintenance — 2026-12-10
 
 `composer audit --locked --no-interaction` returned two medium-severity
 advisories for the existing locked `nesbot/carbon` 3.15.1 dependency
-(CVE-2026-141398 and CVE-2026-140253). These remain a separate maintenance
-concern.
+(CVE-2026-141398 and CVE-2026-140253). See the
+[latest dependency audit summary](S15-customer-reminders.md#dependency-maintenance)
+for the outstanding maintenance concern.
 
 ## Developer verification — 2026-12-10
 
 - The Developer created the Spanish variant of
   `professional_appointment_rescheduled` with all six ordered body parameters,
-  including the Customer name. Meta template approval remains pending. The
-  other three templates cannot currently be edited while they are under review.
+  including the Customer name. At the time, Meta approval was pending and the
+  other three templates could not be edited while under review.
 - The Developer updated the existing deployed n8n outbound workflow in place
   by replacing only the JavaScript in **Validate send request**. Credentials,
   connections, workflow identity and webhook configuration were preserved.
@@ -662,17 +663,57 @@ concern.
 
 ### Accepted residual limitation
 
-The Developer explicitly accepts the outstanding external verification
-limitation as of December 10, 2026, so V1 development can continue.
-Subsequent live Meta Graph API verification confirmed approval and the
-`es_ES` language code for all four templates. Actual Professional message
-receipt and callback correlation in PostgreSQL remain unverified. The reactive
-delivery above confirms the Customer flow.
+On December 10, 2026, the Developer accepted the outstanding verification of
+live Professional message receipt and PostgreSQL callback correlation so V1
+development could continue. The Developer closed this limitation with the
+[December 15 live verification](#live-verification-on-2026-12-15).
 
-### [Developer] Remaining actions
+## Live verification on 2026-12-15
+
+The Developer completed live end-to-end verification of all four Professional
+notification templates. Meta Graph API confirmed that all four were approved
+with the exact language code `es_ES`. Before enabling Professional
+notifications, the Developer inspected the local delivery ledger and found no
+legacy `es` deliveries requiring remediation. The
+[legacy delivery procedure](../../../../backend/README.md#review-legacy-proactive-template-deliveries-before-enabling-sends)
+still applies before enabling sends in an environment; stored recipient and
+template snapshots remain immutable.
+
+The Developer performed these operations through a real WhatsApp Customer
+Conversation:
+
+| Operation | Delivery ID | Audit ID | Professional ID | Template |
+| --- | ---: | ---: | ---: | --- |
+| Appointment creation | 32 | 4 | 1 | `professional_appointment_created` |
+| Rescheduling without reassignment | 35 | 5 | 1 | `professional_appointment_rescheduled` |
+| Professional unassignment | 38 | 6 | 1 | `professional_appointment_unassigned` |
+| Professional assignment | 39 | 6 | 2 | `professional_appointment_created` |
+| Appointment cancellation | 42 | 7 | 2 | `professional_appointment_cancelled` |
+
+All five messages were received on WhatsApp and reached `delivered` in
+PostgreSQL. Each used `es_ES`, contained the expected ordered parameters and
+Business-local Appointment details, and required exactly one submission attempt.
+PostgreSQL recorded distinct attempt identifiers and provider message identifiers
+for all five deliveries. No provider errors or retries were reported.
+
+Reassignment produced two independent delivery obligations under Appointment
+audit `6`. Both Professionals temporarily used the same authorized
+Developer-owned phone. Automated tests cover routing to distinct recipients;
+the live check used one phone.
+
+The existing Customer Conversation flow remained functional, including Customer
+identity recognition, Appointment proposals, explicit confirmation, creation,
+rescheduling and cancellation.
+
+The previously accepted external verification limitation is **closed**. The
+Developer intends to remove the temporary notification phone numbers from both
+Professionals and restore `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false`.
+That cleanup has not been confirmed.
+
+### [Developer] Rollout procedure
 
 Keep `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false` until steps 1–3
-are complete.
+are complete for the environment being verified.
 
 1. Confirm the approved Spanish content, parameter order and availability
    of all four `es_ES` templates to the configured sender.
@@ -688,6 +729,8 @@ are complete.
    correlation.
 
 ### [Developer] Live smoke test
+
+The December 15 results are recorded [above](#live-verification-on-2026-12-15).
 
 Perform a bounded live verification covering:
 
@@ -742,7 +785,8 @@ S14 is complete when:
 - Live template delivery is verified, or unresolved external verification limitations are explicitly documented and accepted by the Developer.
 - No unrelated or future-slice functionality has been introduced.
 
-S14 is **Done** for V1 development as of December 10, 2026, with the
-[explicitly accepted residual limitation](#accepted-residual-limitation).
+S14 remains **Done** for V1 development as of December 10, 2026. The Developer
+closed the previously accepted external verification limitation on
+December 15, 2026, with [live receipt and callback verification](#live-verification-on-2026-12-15).
 
 Do not create a Git commit or change Git state. The Developer controls repository history.
