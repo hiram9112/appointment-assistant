@@ -118,7 +118,7 @@ class ProfessionalNotificationLedgerTest extends TestCase
     #[TestWith(['phone_number_id', '200'])]
     #[TestWith(['recipient_phone', '+12025550181'])]
     #[TestWith(['template_name', 'different_template'])]
-    #[TestWith(['template_language', 'es_ES'])]
+    #[TestWith(['template_language', 'es'])]
     #[TestWith(['template_parameters', '["Different Customer","Consulta","01/01/2030","10:00–11:00"]'])]
     public function test_postgresql_protects_the_delivery_source_and_snapshot(string $column, mixed $value): void
     {
@@ -140,7 +140,7 @@ class ProfessionalNotificationLedgerTest extends TestCase
             'phone_number_id' => '100',
             'recipient_phone' => '+12025550180',
             'template_name' => 'professional_appointment_created',
-            'template_language' => 'es',
+            'template_language' => 'es_ES',
             'template_parameters' => ['Ana María García López', 'Consulta', '01/01/2030', '10:00–11:00'],
         ];
     }

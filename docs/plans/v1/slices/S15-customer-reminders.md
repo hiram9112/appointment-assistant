@@ -194,7 +194,7 @@ Use the following proactive WhatsApp template:
 
 - Name: `customer_appointment_reminder`
 - Category: `UTILITY`
-- Language: Spanish, using the exact approved provider code.
+- Language: Spanish (Spain), `es_ES`, confirmed through the Meta Graph API.
 - Header: `Recordatorio de cita`
 - No buttons or media.
 
@@ -425,12 +425,16 @@ Review implementation against FR-12, BR-11 and this slice plan.
 
 ## [Developer] Provider configuration
 
-1. Create the approved Customer reminder template in Meta.
-2. Obtain approval and verify its exact name, language code, parameter order and sender availability.
-3. Apply the required migrations and reference configuration.
-4. Update and publish the existing n8n outbound workflow, preserving its credentials and configuration.
-5. Inspect pending reminders and configure authorized test recipients.
-6. Enable the reminder send gate only after the required configuration is verified.
+Meta Graph API verification confirmed the `es_ES` language code for
+`customer_appointment_reminder`. Template approval is still pending.
+
+1. Obtain approval and confirm parameter order and sender availability.
+2. Apply the required migrations and reference configuration.
+3. Update and publish the existing n8n outbound workflow, preserving its credentials and configuration.
+4. Inspect pending reminders, follow the
+   [legacy delivery procedure](../../../../backend/README.md#review-legacy-proactive-template-deliveries-before-enabling-sends)
+   for any `es` snapshots, and configure authorized test recipients.
+5. Enable the reminder send gate only after the required configuration is verified.
 
 Preserve S14's independent rollout configuration.
 

@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Application\Appointment\CreateAppointment;
+use App\Application\Appointment\RescheduleAppointment;
 use App\Application\Conversation\AiTurnState;
 use App\Application\Conversation\ConversationAgent;
 use App\Application\WhatsApp\WhatsAppDeliveryState;
@@ -11,10 +13,14 @@ use App\Models\AiTurn;
 use App\Models\Appointment;
 use App\Models\AppointmentProposal;
 use App\Models\Business;
+use App\Models\BusinessOperatingHour;
 use App\Models\ChannelIdentity;
+use App\Models\Customer;
 use App\Models\Professional;
+use App\Models\ProfessionalAvailabilityInterval;
 use App\Models\Service;
 use App\Models\WhatsAppMessageDelivery;
+use DateTimeImmutable;
 use Illuminate\Console\Events\ScheduledTaskFinished;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Http\Client\Request;
@@ -26,7 +32,6 @@ use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Laravel\Ai\Responses\Data\ToolCall;
-use Tests\Fixtures\CustomerReminder;
 use Tests\Fixtures\FakeWhatsAppTransport;
 use Tests\TestCase;
 
@@ -149,27 +154,74 @@ class WhatsAppRuntimeTest extends TestCase
         }
     }
 
-    public function test_scheduler_discovers_due_reminder_and_the_existing_redis_worker_sends_it_once(): void
+    public function test_rescheduling_blocks_a_queued_reminder_and_the_runtime_recovers_and_delivers_its_replacement_once(): void
     {
         $this->travelTo('2030-01-01 12:00:00 UTC');
-        $reminder = CustomerReminder::schedule(Business::factory()->create(), startsInMinutes: 11);
+        $business = Business::factory()->create([
+            'customer_reminders_enabled' => true, 'customer_reminder_minutes' => 14,
+        ]);
+        $customer = Customer::factory()->has(ChannelIdentity::factory(), 'channelIdentities')->create([
+            'phone' => '+34612345678',
+        ]);
+        $service = Service::factory()->for($business)->create();
+        $professional = Professional::factory()->for($business)->create();
+        $professional->services()->attach($service);
+        BusinessOperatingHour::factory()->for($business)->create([
+            'weekday' => 'tuesday', 'opens_at' => '08:00', 'closes_at' => '20:00',
+        ]);
+        ProfessionalAvailabilityInterval::factory()->for($professional)->create([
+            'weekday' => 'tuesday', 'starts_at' => '08:00', 'ends_at' => '20:00',
+        ]);
         config([
             'cache.default' => 'array',
             'database.redis.options.prefix' => 'whatsapp-runtime-test-'.Str::uuid().':',
             'queue.default' => 'redis',
             'queue.connections.redis.queue' => 'default',
+            'whatsapp.inbound_token' => 'test-inbound-token',
+            'whatsapp.business_phone_number_map' => ['100' => $business->id],
+            'whatsapp.professional_notifications.enabled' => false,
+            'whatsapp.professional_notifications.senders' => [],
             'whatsapp.customer_reminders.enabled' => true,
         ]);
+        Http::preventStrayRequests();
         $transport = new FakeWhatsAppTransport;
         $this->app->instance(WhatsAppTransport::class, $transport);
         /** @var RedisQueue $redis */
         $redis = Queue::connection('redis');
 
         try {
+            $appointment = app(CreateAppointment::class)->handle(
+                $business, $customer->id, $service->id, $professional->id,
+                new DateTimeImmutable('2030-01-01 12:15:00 UTC'), 'system', 'scheduler', 'internal',
+            );
+            $this->assertInstanceOf(Appointment::class, $appointment);
+            $reminders = WhatsAppMessageDelivery::query()
+                ->where('source', WhatsAppMessageDelivery::CustomerReminderSource)
+                ->whereRelation('appointmentAudit', 'appointment_id', $appointment->id);
+            $original = (clone $reminders)->sole();
+            $this->assertSame('2030-01-01 12:01:00', $original->scheduled_at->utc()->toDateTimeString());
+
             $this->runScheduleTick();
             $this->assertSame(0, $redis->pendingSize('whatsapp-delivery'));
 
-            $this->travelTo($reminder->scheduled_at);
+            $this->travelTo($original->scheduled_at);
+            $this->runScheduleTick();
+            $this->assertSame(1, $redis->pendingSize('whatsapp-delivery'));
+
+            $rescheduled = app(RescheduleAppointment::class)->handle(
+                $business, $customer->id, $appointment->id,
+                new DateTimeImmutable('2030-01-01 12:45:00 UTC'), null, 'system', 'scheduler', 'internal',
+            );
+            $this->assertInstanceOf(Appointment::class, $rescheduled);
+            $this->assertSame('appointment_rescheduled', $original->refresh()->terminal_reason);
+            $replacement = $reminders->where('appointment_audit_id', $rescheduled->audits()->where('action', 'rescheduled')->sole()->id)->sole();
+            $this->assertSame('2030-01-01 12:31:00', $replacement->scheduled_at->utc()->toDateTimeString());
+
+            $this->workQueue('whatsapp-delivery');
+            $this->assertSame([], $transport->sent);
+            $this->assertSame(0, $original->refresh()->attempt_count);
+
+            $this->travelTo($replacement->scheduled_at);
             $this->runScheduleTick();
             $this->assertSame(1, $redis->pendingSize('whatsapp-delivery'));
             $redis->clear('whatsapp-delivery');
@@ -177,12 +229,23 @@ class WhatsAppRuntimeTest extends TestCase
             $this->travel(30)->seconds();
             $this->runScheduleTick();
             $this->assertSame(1, $redis->pendingSize('whatsapp-delivery'));
-            Queue::push(new SendWhatsAppMessage($reminder->id));
+            Queue::push(new SendWhatsAppMessage($replacement->id));
             $this->workQueue('whatsapp-delivery');
 
             $this->assertCount(1, $transport->sent);
-            $this->assertSame(1, $reminder->refresh()->attempt_count);
-            $this->assertSame(WhatsAppDeliveryState::Accepted, $reminder->state);
+            $this->assertSame($replacement->id, $transport->sent[0]->id);
+            $this->assertSame(1, $replacement->refresh()->attempt_count);
+            $this->assertSame(WhatsAppDeliveryState::Accepted, $replacement->state);
+            $this->assertNull($replacement->delivered_at);
+
+            $this->withToken('test-inbound-token')->postJson('/api/integrations/whatsapp/status', [
+                'phone_number_id' => '100',
+                'attempt_id' => $transport->sent[0]->attempt_id,
+                'provider_message_id' => 'wamid.fake.'.$replacement->id,
+                'status' => 'delivered',
+            ])->assertNoContent();
+            $this->assertSame(WhatsAppDeliveryState::Delivered, $replacement->refresh()->state);
+            $this->assertNotNull($replacement->delivered_at);
             $this->assertDatabaseCount('failed_jobs', 0);
         } finally {
             $redis->clear('default');

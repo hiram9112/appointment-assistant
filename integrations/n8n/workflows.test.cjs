@@ -21,7 +21,7 @@ const templateRequest = {
   message_type: 'template',
   recipient_phone: templatePhone,
   template_name: 'professional_appointment_created',
-  template_language: 'es',
+  template_language: 'es_ES',
   template_parameters: [...customerAndService, ...newSlot],
 };
 const reminderRequest = {
@@ -253,7 +253,7 @@ test('maps each Professional and Customer template to a phone-addressed Graph me
         type: 'template',
         template: {
           name: template_name,
-          language: { code: 'es' },
+          language: { code: 'es_ES' },
           components: [{
             type: 'body',
             parameters: template_parameters.map((text) => ({ type: 'text', text })),
@@ -263,10 +263,12 @@ test('maps each Professional and Customer template to a phone-addressed Graph me
       },
     }, template_name);
   }
-  const localized = validate({ ...templateRequest, template_language: 'es_MX', recipient_id: sender });
-  assert.deepEqual(localized.graphBody.template.language, { code: 'es_MX' });
-  assert.equal(localized.graphBody.to, templatePhone);
-  assert.equal(localized.graphBody.recipient, undefined);
+  for (const language of ['es', 'es_MX']) {
+    const result = validate({ ...templateRequest, template_language: language, recipient_id: sender });
+    assert.deepEqual(result.graphBody.template.language, { code: language });
+    assert.equal(result.graphBody.to, templatePhone);
+    assert.equal(result.graphBody.recipient, undefined);
+  }
 });
 
 test('rejects invalid Professional template requests before producing a Graph message', () => {

@@ -98,13 +98,10 @@ Professional routing and templates are verified.
    the production webhook path and rebinding the existing Laravel and Meta
    credentials before publishing. The same webhook continues to serve
    reactive text requests. Keep the existing inbound workflow for callbacks.
-2. Verify that all four [Professional templates](#proactive-templates) are
-   approved and available to the configured sender, with the exact shared
-   Spanish language code sent by Laravel (currently `es`), static Spanish
-   content, and positional parameters in the documented order. Correct the
-   earlier English template submission or obtain an approved Spanish
-   variant. Confirm the exact code through Meta rather than assuming it from
-   the display label.
+2. Meta Graph API verification confirmed all four
+   [Professional templates](#proactive-templates) are approved with `es_ES`.
+   Confirm availability to the configured sender, static Spanish content,
+   and positional parameters in the documented order.
 3. Apply the reviewed backend migrations and verify the sender's Business
    association in `WHATSAPP_BUSINESS_PHONE_NUMBER_MAP`. If a Business has
    multiple senders, select one explicitly in
@@ -112,8 +109,9 @@ Professional routing and templates are verified.
    to `phone_number_id` strings). Once the full delivery path is available,
    configure only authorized Professional test recipients in international
    E.164 format.
-4. Enable `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED`, reload Laravel
-   configuration, and restart its workers. Follow the
+4. Review [legacy template deliveries](../../backend/README.md#review-legacy-proactive-template-deliveries-before-enabling-sends)
+   before enabling `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED`. Reload Laravel
+   configuration and restart its workers. Follow the
    [S14 live smoke test](../../docs/plans/v1/slices/S14-professional-notifications.md#developer-live-smoke-test)
    for provider acceptance, actual receipt, and callback correlation. Use
    the [backend delivery inspection procedure](../../backend/README.md#inspect-professional-whatsapp-notifications)
@@ -126,10 +124,11 @@ reminder template and sender routing are verified. This gate controls
 sending only; Laravel still schedules eligible reminders according to each
 Business's reminder policy. The Professional send gate is independent.
 
-1. Create the [Customer reminder template](../../docs/plans/v1/slices/S15-customer-reminders.md#template)
-   in Meta. Verify that `customer_appointment_reminder` is approved and
-   available to the configured sender with the exact Spanish language code
-   Laravel sends (currently `es`) and the five ordered body parameters below.
+1. Meta Graph API verification confirmed `es_ES` for the
+   [Customer reminder template](../../docs/plans/v1/slices/S15-customer-reminders.md#template).
+   Approval is still pending. Once approved, confirm
+   `customer_appointment_reminder` is available to the configured sender
+   with the five ordered body parameters below.
 2. Apply the reviewed migrations and verify the Business reminder policy
    and sender mapping. Reminders use `WHATSAPP_BUSINESS_PHONE_NUMBER_MAP` and
    the same explicit per-Business selection in
@@ -138,9 +137,9 @@ Business's reminder policy. The Professional send gate is independent.
 3. Update **Validate send request** in the existing outbound workflow from
    the export and publish it with the existing webhook path and credentials.
    The existing inbound workflow handles status callbacks and Customer replies.
-4. Inspect pending `customer_reminder` deliveries and configure authorized
-   test recipients before enabling the gate. Reload Laravel configuration
-   and restart its workers after enabling it. Follow the
+4. Review [legacy template deliveries](../../backend/README.md#review-legacy-proactive-template-deliveries-before-enabling-sends)
+   and configure authorized test recipients before enabling the gate. Reload
+   Laravel configuration and restart its workers after enabling it. Follow the
    [S15 live smoke test](../../docs/plans/v1/slices/S15-customer-reminders.md#developer-live-smoke-test)
    to verify receipt, timing and callback correlation.
 
@@ -361,7 +360,7 @@ not verified.
 ### Proactive templates
 
 For `template`, Laravel sends `recipient_phone` (E.164 digits without `+`),
-`template_name`, `template_language` (the Spanish provider code), and
+`template_name`, `template_language` (`es_ES` for new deliveries), and
 `template_parameters` (an ordered array of nonblank strings, up to 1,024
 characters each). `recipient_id` and `content` are not needed. n8n uses
 Meta's `to` field, passes the name and language unchanged, and maps the

@@ -80,7 +80,7 @@ class ProfessionalNotificationTest extends TestCase
             ['Ana María García López', 'Consulta', '22/03/2027', '11:00–12:00', '29/03/2027', '00:30–01:30'],
             ['Ana María García López', 'Consulta', '29/03/2027', '00:30–01:30'],
         ], $deliveries->pluck('template_parameters')->all());
-        $this->assertSame(['es', 'es', 'es'], $deliveries->pluck('template_language')->all());
+        $this->assertSame(['es_ES', 'es_ES', 'es_ES'], $deliveries->pluck('template_language')->all());
 
         $delivery = $deliveries->first();
         $this->assertSame('professional', $delivery->source);
@@ -154,7 +154,7 @@ class ProfessionalNotificationTest extends TestCase
                 'message_type' => 'template',
                 'recipient_phone' => '12025550180',
                 'template_name' => $template,
-                'template_language' => 'es',
+                'template_language' => 'es_ES',
                 'template_parameters' => $parameters,
             ], $request->data());
             $this->assertTrue($request->hasHeader('Authorization', 'Bearer test-only'));
@@ -205,7 +205,7 @@ class ProfessionalNotificationTest extends TestCase
         );
         $unassignment = $sent[4][0];
         $this->assertSame(
-            ['professional_appointment_unassigned', 'es', ['Ana María García López', 'Consulta', '22/03/2027', '11:00–12:00']],
+            ['professional_appointment_unassigned', 'es_ES', ['Ana María García López', 'Consulta', '22/03/2027', '11:00–12:00']],
             [$unassignment['template_name'], $unassignment['template_language'], $unassignment['template_parameters']],
         );
     }
@@ -227,7 +227,7 @@ class ProfessionalNotificationTest extends TestCase
         $this->assertSame([$previous->id, $replacement->id], $deliveries->keys()->sort()->values()->all());
         $this->assertSame(self::FirstPhone, $deliveries[$previous->id]->recipient_phone);
         $this->assertSame('professional_appointment_unassigned', $deliveries[$previous->id]->template_name);
-        $this->assertSame('es', $deliveries[$previous->id]->template_language);
+        $this->assertSame('es_ES', $deliveries[$previous->id]->template_language);
         $this->assertSame(['Ana María García López', 'Consulta', '22/03/2027', '11:00–12:00'], $deliveries[$previous->id]->template_parameters);
         $this->assertSame(self::SecondPhone, $deliveries[$replacement->id]->recipient_phone);
         $this->assertSame('professional_appointment_created', $deliveries[$replacement->id]->template_name);

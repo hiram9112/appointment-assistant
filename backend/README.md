@@ -319,6 +319,39 @@ apply here. For authorized investigations, the exact outbound destination and
 body parameters are stored in `recipient_phone` and `template_parameters`;
 those fields contain personal information.
 
+### Review legacy proactive template deliveries before enabling sends
+
+Keep `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false` and
+`WHATSAPP_CUSTOMER_REMINDERS_ENABLED=false`. After deploying the updated
+backend in each environment, check for deliveries that still have the
+previous `es` language snapshot. The send path forwards the stored
+language unchanged, including on retries.
+
+```sql
+SELECT id, source, appointment_audit_id, professional_id, scheduled_at,
+       state, attempt_count, attempt_id, next_attempt_at, claimed_until,
+       uncertain_until, provider_message_id, accepted_at, delivered_at,
+       terminal_at, terminal_reason
+FROM whatsapp_message_deliveries
+WHERE source IN ('professional', 'customer_reminder') AND template_language = 'es'
+ORDER BY source, appointment_audit_id, id;
+```
+
+Keep the original snapshot, attempt history and provider evidence. Leave
+accepted, delivered and terminal rows alone. Let in-flight or uncertain
+attempts resolve through callbacks or normal reconciliation; never replay
+them. Before enabling the relevant gate, obtain Developer approval to
+record a terminal disposition for remaining rows that were never attempted
+or are retryable after a confirmed rejection. Recheck the state under a
+row lock and record the reason in the delivery lifecycle metadata only.
+Repeat the inventory before enabling sends. An unresolved Professional row
+can block later notifications for the same Appointment and Professional.
+
+There is no supported replacement for the same audit and Professional, or
+for the same reminder audit. New Appointment changes generate `es_ES`
+snapshots under the normal eligibility rules. Reminders for obsolete
+schedules or Appointments that have already started are not sent.
+
 ## Tests
 
 Run the backend test suite:

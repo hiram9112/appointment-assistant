@@ -15,7 +15,7 @@ use LogicException;
 
 final class RecordProfessionalNotifications
 {
-    private const TemplateLanguage = 'es';
+    private const TemplateLanguage = 'es_ES';
 
     /** Called with the persisted audit inside the authoritative Appointment transaction. */
     public function handle(Business $business, AppointmentAudit $audit): void

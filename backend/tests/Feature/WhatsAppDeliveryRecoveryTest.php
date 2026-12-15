@@ -203,7 +203,7 @@ class WhatsAppDeliveryRecoveryTest extends TestCase
             'phone_number_id' => $reminder->phone_number_id,
             'recipient_phone' => '+34623456789',
             'template_name' => 'professional_appointment_created',
-            'template_language' => 'es',
+            'template_language' => 'es_ES',
             'template_parameters' => ['Ana', 'Consulta', '01/01/2030', '12:11–12:41'],
         ]);
         $transport = $this->fakeReminderTransport();

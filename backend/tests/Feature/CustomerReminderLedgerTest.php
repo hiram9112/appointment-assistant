@@ -25,7 +25,9 @@ class CustomerReminderLedgerTest extends TestCase
         ]);
         $reactive = WhatsAppMessageDelivery::query()->reactive()->sole();
         $audit = AppointmentAudit::factory()->create();
-        $professional = WhatsAppMessageDelivery::query()->create($this->professionalAttributes($audit))->refresh();
+        $professional = WhatsAppMessageDelivery::query()->create(array_replace(
+            $this->professionalAttributes($audit), ['template_language' => 'es'],
+        ))->refresh();
         $migration = require database_path('migrations/2026_12_10_144156_add_customer_reminders_to_whatsapp_deliveries.php');
 
         $migration->down();
@@ -107,7 +109,7 @@ class CustomerReminderLedgerTest extends TestCase
     #[TestWith(['appointment_audit_id', null])]
     #[TestWith(['phone_number_id', '200'])]
     #[TestWith(['recipient_phone', '+12025550180'])]
-    #[TestWith(['template_language', 'es_ES'])]
+    #[TestWith(['template_language', 'es'])]
     #[TestWith(['template_parameters', '["Elena","Consulta","Laura","02/01/2030","12:00–13:00"]'])]
     public function test_postgresql_protects_the_reminder_schedule_and_payload_snapshot(string $column, mixed $value): void
     {
@@ -127,7 +129,7 @@ class CustomerReminderLedgerTest extends TestCase
             'phone_number_id' => '100',
             'recipient_phone' => '+34612345678',
             'template_name' => 'customer_appointment_reminder',
-            'template_language' => 'es',
+            'template_language' => 'es_ES',
             'template_parameters' => ['Ana', 'Consulta', 'Laura', '02/01/2030', '12:00–13:00'],
         ];
     }
@@ -141,7 +143,7 @@ class CustomerReminderLedgerTest extends TestCase
             'phone_number_id' => '100',
             'recipient_phone' => '+12025550180',
             'template_name' => 'professional_appointment_created',
-            'template_language' => 'es',
+            'template_language' => 'es_ES',
             'template_parameters' => ['Ana', 'Consulta', '02/01/2030', '12:00–13:00'],
         ];
     }

@@ -47,7 +47,7 @@ class CustomerReminderTest extends TestCase
         $this->assertSame('2027-03-27T10:00:00+00:00', $reminder->scheduled_at->utc()->toIso8601String());
         $this->assertSame(['Ana María', 'Consulta', 'Dra. Laura', '28/03/2027', '12:00–13:00'], $reminder->template_parameters);
         $this->assertSame('customer_appointment_reminder', $reminder->template_name);
-        $this->assertSame('es', $reminder->template_language);
+        $this->assertSame('es_ES', $reminder->template_language);
         $this->assertSame('100', $reminder->phone_number_id);
         $this->assertSame('+34612345678', $reminder->recipient_phone);
         $this->assertSame('612 345 678', $customer->fresh()->phone);

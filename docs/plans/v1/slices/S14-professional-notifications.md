@@ -95,7 +95,8 @@ Use the persisted audit's before/after snapshots to identify the change and affe
 
 Use proactive WhatsApp template messages rather than reactive free-form text.
 
-Meta approval of the four templates is pending.
+Live Meta Graph API verification confirmed all four templates are approved
+with language code `es_ES`.
 
 | Template                               | Header              | Ordered body parameters                                                                   |
 | -------------------------------------- | ------------------- | ----------------------------------------------------------------------------------------- |
@@ -104,7 +105,7 @@ Meta approval of the four templates is pending.
 | `professional_appointment_cancelled`   | Cita cancelada      | Customer name, Service name, date, time range                                             |
 | `professional_appointment_unassigned`  | Cita reasignada     | Customer name, Service name, previous date, previous time range                           |
 
-The templates use static Spanish text and numbered body parameters. All four use one fixed Spanish language code defined in the notification component, with no environment setting or language fallback. No buttons, media or dynamic headers are required.
+The templates use static Spanish text and numbered body parameters. All four use the fixed language code `es_ES` in the notification component, with no environment setting or language fallback. No buttons, media or dynamic headers are required.
 
 Use:
 
@@ -125,9 +126,8 @@ Do not reconstruct historical notification content from mutable Appointment, Cus
 
 Keep the template mapping small and explicit.
 
-The Developer must verify the approved template names, the exact shared Spanish provider code and the parameter contracts before live delivery. The Spanish variant created for the earlier English-language submission is awaiting approval.
-
-Do not assume the provider language code from the WhatsApp Manager display label.
+Before live delivery, the Developer must confirm sender availability and the
+parameter contracts for the approved templates.
 
 ### 2.4. Shared delivery persistence
 
@@ -663,28 +663,28 @@ concern.
 ### Accepted residual limitation
 
 The Developer explicitly accepts the outstanding external verification
-limitation as of December 10, 2026, so V1 development can continue. Meta
-approval for all four templates, the exact Spanish provider language code,
-actual Professional message receipt, and callback correlation in PostgreSQL
-remain unverified. The reactive delivery above confirms the Customer flow.
+limitation as of December 10, 2026, so V1 development can continue.
+Subsequent live Meta Graph API verification confirmed approval and the
+`es_ES` language code for all four templates. Actual Professional message
+receipt and callback correlation in PostgreSQL remain unverified. The reactive
+delivery above confirms the Customer flow.
 
 ### [Developer] Remaining actions
 
-Keep `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false` until steps 1–4
+Keep `WHATSAPP_PROFESSIONAL_NOTIFICATIONS_ENABLED=false` until steps 1–3
 are complete.
 
-1. Obtain final Meta approval for all four templates with the updated
-   Customer name parameter. Confirm the template names, approved Spanish
-   content, parameter order, and availability to the configured sender.
-2. Verify the exact shared Spanish provider language code against Laravel's
-   `es` and correct the implementation if necessary.
-3. Inspect existing pending Professional deliveries and their stored
-   recipient and template snapshots before enabling live sends.
-4. Configure authorized Professional test recipients. The existing Meta test
+1. Confirm the approved Spanish content, parameter order and availability
+   of all four `es_ES` templates to the configured sender.
+2. Inspect existing pending Professional deliveries and their stored
+   recipient and template snapshots. Follow the
+   [legacy delivery procedure](../../../../backend/README.md#review-legacy-proactive-template-deliveries-before-enabling-sends)
+   for any rows still using `es`.
+3. Configure authorized Professional test recipients. The existing Meta test
    sender and the Developer's own authorized phone may be used. Automated
    tests cover distinct recipients and both sides of reassignment.
-5. Enable Professional notifications.
-6. Complete the live smoke test below and verify actual receipt and callback
+4. Enable Professional notifications.
+5. Complete the live smoke test below and verify actual receipt and callback
    correlation.
 
 ### [Developer] Live smoke test

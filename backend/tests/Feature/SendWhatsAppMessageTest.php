@@ -142,7 +142,7 @@ class SendWhatsAppMessageTest extends TestCase
             'message_type' => 'template',
             'recipient_phone' => '34612345678',
             'template_name' => 'customer_appointment_reminder',
-            'template_language' => 'es',
+            'template_language' => 'es_ES',
             'template_parameters' => $reminder->template_parameters,
         ], $request->data());
         $this->assertSame($expected, $reminder->state);

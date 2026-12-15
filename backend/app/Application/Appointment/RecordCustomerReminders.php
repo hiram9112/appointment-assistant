@@ -15,7 +15,7 @@ use LogicException;
 
 final class RecordCustomerReminders
 {
-    private const TemplateLanguage = 'es';
+    private const TemplateLanguage = 'es_ES';
 
     public function __construct(
         private NormalizeCustomerPhone $phones,
