@@ -6,6 +6,9 @@ use App\Models\Business;
 use App\Models\Professional;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 class ProfessionalTest extends TestCase
@@ -52,6 +55,68 @@ class ProfessionalTest extends TestCase
     {
         $this->expectException(QueryException::class);
         Professional::factory()->create(['last_name' => null]);
+    }
+
+    public function test_calendar_routing_is_optional_opaque_and_hidden_from_serialization(): void
+    {
+        $business = Business::factory()->create();
+        $calendarId = 'Opaque+Route_42@example.test';
+        [$first, $second] = Professional::factory()->count(2)->for($business)->create();
+        $this->assertSame([null, null], $business->professionals()->orderBy('id')->pluck('google_calendar_id')->all());
+
+        $first->update(['google_calendar_id' => $calendarId]);
+        $second->update(['google_calendar_id' => strtolower($calendarId)]);
+
+        $first->refresh();
+        $this->assertSame($calendarId, $first->google_calendar_id);
+        $this->assertSame(strtolower($calendarId), $second->fresh()->google_calendar_id);
+        $this->assertArrayNotHasKey('google_calendar_id', $first->toArray());
+        $this->assertStringNotContainsString($calendarId, $first->toJson());
+
+        $first->update(['google_calendar_id' => null]);
+        $this->assertNull($first->fresh()->google_calendar_id);
+    }
+
+    public function test_calendar_routing_cannot_be_shared_across_professionals(): void
+    {
+        $calendarId = 'reserved-for-one-professional@example.test';
+        Professional::factory()->create(['google_calendar_id' => $calendarId]);
+
+        $this->expectException(QueryException::class);
+        $this->expectExceptionCode('23505');
+        DB::transaction(fn () => Professional::factory()->create(['google_calendar_id' => $calendarId]));
+    }
+
+    #[TestWith(['primary'])]
+    #[TestWith(['PRIMARY'])]
+    #[TestWith([''])]
+    #[TestWith(['calendar id'])]
+    #[TestWith(["calendar\t"])]
+    #[TestWith([123])]
+    public function test_model_rejects_invalid_calendar_routing(mixed $calendarId): void
+    {
+        $professional = Professional::factory()->create();
+
+        try {
+            $professional->update(['google_calendar_id' => $calendarId]);
+            $this->fail('Invalid calendar routing was accepted.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('google_calendar_id', $exception->errors());
+        }
+
+        $this->assertNull($professional->fresh()->google_calendar_id);
+    }
+
+    #[TestWith(['primary'])]
+    #[TestWith([''])]
+    #[TestWith(["calendar\t"])]
+    public function test_postgresql_rejects_invalid_calendar_routing_on_direct_writes(string $calendarId): void
+    {
+        $professional = Professional::factory()->create();
+
+        $this->expectException(QueryException::class);
+        $this->expectExceptionCode('23514');
+        DB::transaction(fn () => Professional::whereKey($professional->id)->update(['google_calendar_id' => $calendarId]));
     }
 
     public function test_reference_professionals_are_seeded_and_reseeding_preserves_their_ids(): void
