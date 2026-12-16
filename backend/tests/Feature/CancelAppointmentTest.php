@@ -106,6 +106,7 @@ class CancelAppointmentTest extends TestCase
             $this->assertSame(Outcome::NotEligible, $this->cancel());
         }
         $this->assertDatabaseCount('appointment_audits', 0);
+        $this->assertDatabaseCount('appointment_calendar_syncs', 0);
     }
 
     public function test_notice_is_advisory_and_independent_of_rescheduling(): void

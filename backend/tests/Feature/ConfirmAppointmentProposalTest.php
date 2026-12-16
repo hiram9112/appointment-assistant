@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Application\Appointment\AppointmentCalendarSyncReady;
 use App\Application\Availability\AppointmentOccupancy;
 use App\Application\Availability\PostgresAppointmentOccupancy;
 use App\Application\Availability\ReschedulingAppointmentOccupancy;
@@ -28,6 +29,7 @@ use App\Jobs\SendWhatsAppMessage;
 use App\Models\AiTurn;
 use App\Models\Appointment;
 use App\Models\AppointmentAudit;
+use App\Models\AppointmentCalendarSync;
 use App\Models\AppointmentProposal;
 use App\Models\Business;
 use App\Models\BusinessOperatingHour;
@@ -138,10 +140,20 @@ class ConfirmAppointmentProposalTest extends TestCase
         $this->customer->update(['phone' => '+34612345678']);
         $this->business->update(['customer_reminders_enabled' => true, 'customer_reminder_minutes' => 1440]);
         config([
+            'calendar_sync.enabled' => true,
             'whatsapp.business_phone_number_map' => ['100' => $this->business->id],
             'whatsapp.professional_notifications.senders' => [],
         ]);
+        $this->assertNull($this->professional->fresh()->google_calendar_id);
         Queue::fake([SendWhatsAppMessage::class]);
+        $calendarSignals = [];
+        Event::listen(AppointmentCalendarSyncReady::class, function (AppointmentCalendarSyncReady $event) use (&$calendarSignals, $proposal): void {
+            $calendarSignals[] = [
+                DB::transactionLevel(),
+                $proposal->fresh()->state,
+                AppointmentCalendarSync::findOrFail($event->syncId)->desired_audit_id,
+            ];
+        });
         Event::listen(WhatsAppDeliveryReady::class, function (WhatsAppDeliveryReady $event) use ($proposal): void {
             $this->assertSame(0, DB::transactionLevel());
             $this->assertSame(AppointmentProposalState::Completed, $proposal->fresh()->state);
@@ -154,6 +166,8 @@ class ConfirmAppointmentProposalTest extends TestCase
             $this->assertSame('created', $this->invoke(['decision' => 'confirm'])['outcome']);
             $this->assertDatabaseHas('whatsapp_message_deliveries', ['source' => 'professional']);
             $this->assertDatabaseHas('whatsapp_message_deliveries', ['source' => 'customer_reminder']);
+            $this->assertDatabaseHas('appointment_calendar_syncs', ['desired_audit_id' => AppointmentAudit::sole()->id]);
+            $this->assertSame([], $calendarSignals);
             Queue::assertNotPushed(SendWhatsAppMessage::class);
         } finally {
             DB::rollBack();
@@ -161,14 +175,17 @@ class ConfirmAppointmentProposalTest extends TestCase
 
         $this->assertDatabaseCount('appointments', 0);
         $this->assertDatabaseCount('appointment_audits', 0);
+        $this->assertDatabaseCount('appointment_calendar_syncs', 0);
         $this->assertDatabaseMissing('whatsapp_message_deliveries', ['source' => 'professional']);
         $this->assertDatabaseMissing('whatsapp_message_deliveries', ['source' => 'customer_reminder']);
         $this->assertSame(AppointmentProposalState::Pending, $proposal->fresh()->state);
         $this->assertNull($proposal->fresh()->result);
+        $this->assertSame([], $calendarSignals);
         Queue::assertNotPushed(SendWhatsAppMessage::class);
 
-        $result = DB::transaction(function (): array {
+        $result = DB::transaction(function () use (&$calendarSignals): array {
             $result = $this->invoke(['decision' => 'confirm']);
+            $this->assertSame([], $calendarSignals);
             Queue::assertNotPushed(SendWhatsAppMessage::class);
 
             return $result;
@@ -177,8 +194,10 @@ class ConfirmAppointmentProposalTest extends TestCase
         $this->assertSame($result, $this->invoke(['decision' => 'confirm']));
         $this->assertDatabaseCount('appointments', 1);
         $this->assertDatabaseCount('appointment_audits', 1);
+        $this->assertDatabaseCount('appointment_calendar_syncs', 1);
         $delivery = WhatsAppMessageDelivery::query()->where('source', 'professional')->sole();
         $reminder = WhatsAppMessageDelivery::query()->where('source', 'customer_reminder')->sole();
+        $this->assertSame([[0, AppointmentProposalState::Completed, $delivery->appointment_audit_id]], $calendarSignals);
         $this->assertSame($delivery->appointment_audit_id, $reminder->appointment_audit_id);
         $this->assertSame('+34612345678', $reminder->recipient_phone);
         $this->assertSame(WhatsAppDeliveryState::Pending, $reminder->state);

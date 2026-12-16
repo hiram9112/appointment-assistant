@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Application\Appointment\AppointmentCalendarSyncReady;
+use App\Application\Appointment\AppointmentCalendarSyncState;
 use App\Application\Appointment\CancelAppointment;
 use App\Application\Appointment\CreateAppointment;
 use App\Application\Appointment\RecordAppointmentAttendance;
@@ -23,6 +25,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
@@ -134,8 +137,11 @@ class CustomerReminderTest extends TestCase
             'whatsapp.professional_notifications.senders' => [$business->id => '00200'],
         ]);
         $appointment = $this->book($business, $customer, $service, $professional);
+        $syncId = $appointment->calendarSync()->sole()->id;
 
         $this->move($business, $appointment, self::Start, $replacement);
+        $this->assertSame($replacement->id, $appointment->fresh()->professional_id);
+        $this->assertSame($appointment->audits()->get()->last()->id, $appointment->calendarSync()->sole()->desired_audit_id);
         $this->move($business, $appointment, self::Start, $professional);
 
         [$first, $second, $third] = $this->reminders()->orderBy('id')->get()->all();
@@ -146,6 +152,9 @@ class CustomerReminderTest extends TestCase
         $this->assertSame('appointment_rescheduled', $first->terminal_reason);
         $this->assertSame('appointment_rescheduled', $second->terminal_reason);
         $this->assertNull($third->terminal_at);
+        $sync = $appointment->calendarSync()->sole();
+        $this->assertSame($syncId, $sync->id);
+        $this->assertSame($third->appointment_audit_id, $sync->desired_audit_id);
     }
 
     public function test_delivered_reminder_is_preserved_and_rescheduling_creates_an_independent_reminder(): void
@@ -178,16 +187,26 @@ class CustomerReminderTest extends TestCase
     public function test_no_op_and_buffer_only_changes_preserve_the_revision_but_end_time_changes_replace_it(): void
     {
         [$business, $customer, $service, $professional] = $this->schedule();
+        config(['calendar_sync.enabled' => false]);
+        $professional->update(['google_calendar_id' => 'fake-calendar@example.test']);
         $appointment = $this->book($business, $customer, $service, $professional);
         $original = $this->reminders()->sole();
+        $sync = $appointment->calendarSync()->sole();
+        $this->assertSame($original->appointment_audit_id, $sync->desired_audit_id);
+        $this->assertSame(AppointmentCalendarSyncState::Pending, $sync->state);
+        $this->assertNull($sync->calendar_id);
+        Event::fake([AppointmentCalendarSyncReady::class]);
 
         $this->move($business, $appointment, self::Start);
         $this->assertSame(['created'], $appointment->audits()->pluck('action')->all());
+        $this->assertSame($sync->getAttributes(), $sync->fresh()->getAttributes());
+        Event::assertNotDispatched(AppointmentCalendarSyncReady::class);
         $service->update(['buffer_before_minutes' => 5]);
         $this->move($business, $appointment, self::Start);
 
         $this->assertSame(['created', 'rescheduled'], $appointment->audits()->pluck('action')->all());
         $this->assertSame($original->getAttributes(), $this->reminders()->sole()->getAttributes());
+        $this->assertSame($appointment->audits()->where('action', 'rescheduled')->sole()->id, $sync->fresh()->desired_audit_id);
 
         $service->update(['duration_minutes' => 45]);
         $this->move($business, $appointment, self::Start);
@@ -196,6 +215,7 @@ class CustomerReminderTest extends TestCase
         $replacement = $this->reminders()->whereKeyNot($original->id)->sole();
         $this->assertSame('12:00–12:45', $replacement->template_parameters[4]);
         $this->assertNull($replacement->terminal_at);
+        $this->assertSame($replacement->appointment_audit_id, $sync->fresh()->desired_audit_id);
     }
 
     public function test_late_rescheduling_invalidates_the_previous_reminder_without_a_replacement(): void
@@ -220,6 +240,7 @@ class CustomerReminderTest extends TestCase
         [$business, $customer, $service, $professional] = $this->schedule();
         $appointment = $this->book($business, $customer, $service, $professional);
         $reminder = $this->reminders()->sole();
+        $sync = $appointment->calendarSync()->sole();
         $attempt = '8a85bda4-2ac5-4dbf-9202-66c690aa450b';
         $reminder->state = WhatsAppDeliveryState::Failed;
         $reminder->attempt_count = 1;
@@ -242,6 +263,7 @@ class CustomerReminderTest extends TestCase
         $this->assertNotNull($reminder->terminal_at);
         $this->assertNull($reminder->next_attempt_at);
         $this->assertSame([$attempt, 1, '130429'], [$reminder->attempt_id, $reminder->attempt_count, $reminder->provider_error_code]);
+        $this->assertSame($appointment->audits()->where('action', $status)->sole()->id, $sync->fresh()->desired_audit_id);
     }
 
     public function test_business_policy_changes_have_no_retroactive_effect_but_apply_to_new_revisions(): void
@@ -302,6 +324,32 @@ class CustomerReminderTest extends TestCase
         $this->assertSame($appointment->getAttributes(), $appointment->fresh()->getAttributes());
         $this->assertSame(['created'], $appointment->audits()->pluck('action')->all());
         $this->assertSame($reminder->getAttributes(), $this->reminders()->sole()->getAttributes());
+    }
+
+    public function test_calendar_persistence_failure_rolls_back_rescheduling_and_both_whatsapp_obligations(): void
+    {
+        [$business, $customer, $service, $professional] = $this->schedule();
+        $professional->update(['notification_phone' => '+12025550180']);
+        $appointment = $this->book($business, $customer, $service, $professional)->refresh();
+        $sync = $appointment->calendarSync()->sole();
+        $deliveries = WhatsAppMessageDelivery::query()->orderBy('id')->get()->map->getAttributes()->all();
+        $this->assertCount(2, $deliveries);
+        DB::statement('ALTER TABLE appointment_calendar_syncs ADD CONSTRAINT test_reject_calendar_revision CHECK (desired_audit_id = '.(int) $sync->desired_audit_id.')');
+        Event::fake([AppointmentCalendarSyncReady::class]);
+
+        try {
+            $this->move($business, $appointment, self::LaterStart);
+            $this->fail('Calendar synchronization persistence failure did not propagate.');
+        } catch (QueryException $exception) {
+            $this->assertSame('23514', $exception->errorInfo[0]);
+            $this->assertStringContainsString('test_reject_calendar_revision', $exception->getMessage());
+        }
+
+        $this->assertSame($appointment->getAttributes(), $appointment->fresh()->getAttributes());
+        $this->assertSame(['created'], $appointment->audits()->pluck('action')->all());
+        $this->assertSame($sync->getAttributes(), $sync->fresh()->getAttributes());
+        $this->assertSame($deliveries, WhatsAppMessageDelivery::query()->orderBy('id')->get()->map->getAttributes()->all());
+        Event::assertNotDispatched(AppointmentCalendarSyncReady::class);
     }
 
     private function assertReminderPersistenceFails(callable $operation): void

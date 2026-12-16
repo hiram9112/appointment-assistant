@@ -111,6 +111,7 @@ class RecordAppointmentAttendanceTest extends TestCase
         $this->assertSame(Outcome::NotEligible, $this->record('completed'));
         $this->assertSame('confirmed', $this->appointment->fresh()->status);
         $this->assertDatabaseCount('appointment_audits', 0);
+        $this->assertDatabaseCount('appointment_calendar_syncs', 0);
         $this->travelTo(new DateTimeImmutable('2026-11-09 10:00 UTC'));
         $this->assertInstanceOf(Appointment::class, $this->record('completed'));
     }
