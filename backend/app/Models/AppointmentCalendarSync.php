@@ -38,6 +38,7 @@ class AppointmentCalendarSync extends Model
             'attempt_count' => 'integer',
             'claimed_until' => 'immutable_datetime',
             'next_attempt_at' => 'immutable_datetime',
+            'provider_retry_until' => 'immutable_datetime',
             'in_flight_operation' => 'array',
             'last_synced_at' => 'immutable_datetime',
         ];

@@ -8,5 +8,6 @@ final readonly class CalendarSyncResult
     public function __construct(
         public CalendarSyncOutcome $outcome,
         public ?array $event = null,
+        public ?int $retryAfterSeconds = null,
     ) {}
 }

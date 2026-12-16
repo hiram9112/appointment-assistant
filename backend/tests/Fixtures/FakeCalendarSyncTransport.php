@@ -31,6 +31,11 @@ final class FakeCalendarSyncTransport implements CalendarSyncTransport
 
     private int $version = 0;
 
+    public function isConfigured(): bool
+    {
+        return true;
+    }
+
     public function execute(CalendarSyncRequest $request): CalendarSyncResult
     {
         if (DB::transactionLevel() !== 0 || $request->deadlineAt <= now()->timestamp) {

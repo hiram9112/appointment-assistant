@@ -6,11 +6,14 @@ use App\Models\Appointment;
 use App\Models\AppointmentCalendarSync;
 use Closure;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use LogicException;
 
 final class SynchronizeAppointmentCalendar
 {
+    public const JobTimeoutSeconds = 240;
+
     private const ExecutionSeconds = 210;
 
     private const RequestSeconds = 30;
@@ -22,21 +25,43 @@ final class SynchronizeAppointmentCalendar
         private AppointmentCalendarEvent $events,
     ) {}
 
+    public function isEnabled(): bool
+    {
+        if (config('calendar_sync.enabled') !== true || ! $this->transport->isConfigured()) {
+            return false;
+        }
+
+        $reservation = (int) config('queue.connections.redis.retry_after');
+        $lease = (int) config('calendar_sync.claim_seconds');
+        if ($reservation <= self::JobTimeoutSeconds || $lease <= $reservation) {
+            Log::warning('Invalid Calendar synchronization timeout configuration.', [
+                'job_timeout_seconds' => self::JobTimeoutSeconds,
+                'redis_retry_after_seconds' => $reservation,
+                'claim_seconds' => $lease,
+            ]);
+
+            return false;
+        }
+
+        return true;
+    }
+
     public function handle(int $syncId, bool $reconcile = false): void
     {
-        if (config('calendar_sync.enabled') !== true) {
+        if (! $this->isEnabled()) {
             return;
         }
         if (DB::transactionLevel() !== 0) {
             throw new LogicException('Calendar synchronization must run outside an existing transaction.');
         }
+        $deadline = now()->timestamp + self::ExecutionSeconds;
         $candidate = AppointmentCalendarSync::query()->find($syncId);
         $claim = $candidate === null ? null : $this->claim($candidate, $reconcile);
         if ($claim === null) {
             return;
         }
 
-        $deadline = min(now()->timestamp + self::ExecutionSeconds, $claim->claimed_until->timestamp - 1);
+        $deadline = min($deadline, $claim->claimed_until->timestamp - 1);
         for ($pass = 0; $pass < self::MaxPasses; $pass++) {
             if (! $this->synchronize($claim, $deadline, firstPass: $pass === 0)) {
                 return;
@@ -50,16 +75,9 @@ final class SynchronizeAppointmentCalendar
     {
         return $this->underLock($candidate, function (AppointmentCalendarSync $sync, Appointment $appointment) use ($reconcile): ?AppointmentCalendarSync {
             $now = now();
-            if ($sync->claimed_until?->gt($now) || (! $reconcile && (
-                in_array($sync->state, [AppointmentCalendarSyncState::Synced, AppointmentCalendarSyncState::Failed], true)
-                || $sync->next_attempt_at?->gt($now)
-            ))) {
+            if ($sync->claimed_until?->gt($now) || $sync->next_attempt_at?->gt($now) || $sync->provider_retry_until?->gt($now)
+                || (! $reconcile && in_array($sync->state, [AppointmentCalendarSyncState::Synced, AppointmentCalendarSyncState::Failed], true))) {
                 return null;
-            }
-
-            if ($reconcile) {
-                $sync->attempt_count = 0;
-                $sync->last_error = null;
             }
 
             $calendar = $this->desiredCalendar($appointment);
@@ -73,9 +91,15 @@ final class SynchronizeAppointmentCalendar
                     ? 'calendar_attempts_exhausted'
                     : 'calendar_mutation_unresolved';
                 $this->release($sync, AppointmentCalendarSyncState::Failed);
+                $this->logFailure($sync);
 
                 return null;
             }
+            if ($reconcile) {
+                $sync->attempt_count = 0;
+                $sync->last_error = null;
+            }
+            $sync->provider_retry_until = null;
 
             $sync->fill([
                 'state' => AppointmentCalendarSyncState::Syncing,
@@ -150,8 +174,8 @@ final class SynchronizeAppointmentCalendar
             if (! $deleted) {
                 return $result;
             }
-        } elseif ($result->outcome !== CalendarSyncOutcome::Missing) {
-            $this->failAttempt($claim, 'calendar_event_read_failed', permanent: $result->outcome === CalendarSyncOutcome::Rejected);
+        } elseif ($result->outcome !== CalendarSyncOutcome::Missing || ($result->retryAfterSeconds ?? 0) > 0) {
+            $this->failAttempt($claim, 'calendar_event_read_failed', permanent: $result->outcome === CalendarSyncOutcome::Rejected, retryAfterSeconds: $result->retryAfterSeconds);
 
             return null;
         }
@@ -163,7 +187,7 @@ final class SynchronizeAppointmentCalendar
                 return new CalendarSyncResult(CalendarSyncOutcome::Missing);
             }
             $permanent = in_array($probe->outcome, [CalendarSyncOutcome::Missing, CalendarSyncOutcome::Rejected], true);
-            $this->failAttempt($claim, 'calendar_access_unverified', permanent: $permanent);
+            $this->failAttempt($claim, 'calendar_access_unverified', permanent: $permanent, retryAfterSeconds: $probe->retryAfterSeconds);
         } else {
             $this->failAttempt($claim, 'calendar_execution_limit');
         }
@@ -301,16 +325,16 @@ final class SynchronizeAppointmentCalendar
                 }
             } elseif (in_array($result->outcome, [CalendarSyncOutcome::Conflict, CalendarSyncOutcome::Retryable, CalendarSyncOutcome::Rejected], true)) {
                 $sync->in_flight_operation = null;
-                if ($result->outcome === CalendarSyncOutcome::Conflict) {
+                if ($result->outcome === CalendarSyncOutcome::Conflict && ($result->retryAfterSeconds ?? 0) <= 0) {
                     return true;
                 }
 
-                $this->finishFailure($sync, 'calendar_mutation_rejected', permanent: $result->outcome === CalendarSyncOutcome::Rejected);
+                $this->finishFailure($sync, 'calendar_mutation_rejected', permanent: $result->outcome === CalendarSyncOutcome::Rejected, retryAfterSeconds: $result->retryAfterSeconds);
 
                 return false;
             }
 
-            $this->finishFailure($sync, 'calendar_mutation_unresolved');
+            $this->finishFailure($sync, 'calendar_mutation_unresolved', retryAfterSeconds: $result->retryAfterSeconds);
 
             return false;
         }) ?? false;
@@ -367,13 +391,23 @@ final class SynchronizeAppointmentCalendar
         ]);
     }
 
-    private function failAttempt(AppointmentCalendarSync $claim, string $reason, bool $permanent = false): void
+    private function failAttempt(AppointmentCalendarSync $claim, string $reason, bool $permanent = false, ?int $retryAfterSeconds = null): void
     {
-        $this->checkpoint($claim, fn (AppointmentCalendarSync $sync) => $this->finishFailure($sync, $reason, $permanent));
+        $this->checkpoint($claim, fn (AppointmentCalendarSync $sync) => $this->finishFailure($sync, $reason, $permanent, $retryAfterSeconds));
     }
 
-    private function finishFailure(AppointmentCalendarSync $sync, string $reason, bool $permanent = false): void
+    private function finishFailure(AppointmentCalendarSync $sync, string $reason, bool $permanent = false, ?int $retryAfterSeconds = null): void
     {
+        $now = now();
+        if ($retryAfterSeconds !== null && $retryAfterSeconds > 0) {
+            // Round up because the sync model persists timestamps to whole seconds.
+            $providerRetryUntil = $now->copy()->addSeconds($retryAfterSeconds);
+            if ($providerRetryUntil->microsecond !== 0) {
+                $providerRetryUntil->addSecond();
+            }
+            $sync->provider_retry_until = $providerRetryUntil;
+        }
+
         $superseded = $sync->desired_audit_id !== $sync->claimed_audit_id;
         $this->release($sync, AppointmentCalendarSyncState::Pending);
         if ($superseded) {
@@ -383,13 +417,30 @@ final class SynchronizeAppointmentCalendar
         $sync->last_error = $reason;
         if ($permanent || $sync->attempt_count >= $this->maxAttempts()) {
             $sync->state = AppointmentCalendarSyncState::Failed;
-
-            return;
+        } else {
+            $delays = config('calendar_sync.retry_delays_seconds');
+            $attempt = max(1, $sync->attempt_count);
+            $delay = $delays[min($attempt, count($delays)) - 1];
+            $sync->next_attempt_at = $now->addSeconds($delay);
         }
+        $this->logFailure($sync);
+    }
 
-        $delays = config('calendar_sync.retry_delays_seconds');
-        $attempt = max(1, $sync->attempt_count);
-        $sync->next_attempt_at = now()->addSeconds($delays[min($attempt, count($delays)) - 1]);
+    private function logFailure(AppointmentCalendarSync $sync): void
+    {
+        $context = [
+            'sync_id' => $sync->id,
+            'appointment_id' => $sync->appointment_id,
+            'audit_id' => $sync->desired_audit_id,
+            'attempt_count' => $sync->attempt_count,
+            'max_attempts' => $this->maxAttempts(),
+            'state' => $sync->state->value,
+            'next_attempt_at' => $sync->next_attempt_at?->toAtomString(),
+            'provider_retry_until' => $sync->provider_retry_until?->toAtomString(),
+            'operation_id' => $sync->in_flight_operation['operation_id'] ?? null,
+            'reason' => $sync->last_error,
+        ];
+        DB::afterCommit(static fn () => Log::warning('Calendar synchronization attempt did not converge.', $context));
     }
 
     private function release(AppointmentCalendarSync $sync, AppointmentCalendarSyncState $state): void

@@ -21,6 +21,7 @@ class AppointmentCalendarSyncTest extends TestCase
     {
         $routingMigration = require database_path('migrations/2026_12_15_160326_add_google_calendar_id_to_professionals_table.php');
         $syncMigration = require database_path('migrations/2026_12_15_160327_create_appointment_calendar_syncs_table.php');
+        $providerRetryMigration = require database_path('migrations/2026_12_16_114624_add_provider_retry_until_to_appointment_calendar_syncs_table.php');
         $audit = AppointmentAudit::factory()->create()->refresh();
         $appointment = $audit->appointment;
         $syncMigration->down();
@@ -42,6 +43,11 @@ class AppointmentCalendarSyncTest extends TestCase
         $this->assertSame(0, $sync->attempt_count);
         $this->assertNotNull($sync->created_at);
         $this->assertNotNull($sync->updated_at);
+
+        $previousAttributes = $sync->getAttributes();
+        $providerRetryMigration->up();
+
+        $this->assertSame($previousAttributes + ['provider_retry_until' => null], $sync->fresh()->getAttributes());
     }
 
     public function test_postgresql_allows_at_most_one_sync_record_per_appointment(): void
