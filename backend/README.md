@@ -179,10 +179,27 @@ an exact dispatch time.
 
 ### Calendar synchronization and recovery
 
-The Calendar worker uses `calendar-sync` on Redis. Keep
-`GOOGLE_CALENDAR_SYNC_ENABLED=false` until the provider integration is deployed
-and verified. The current disabled transport leaves obligations in PostgreSQL
-without using attempts.
+Follow the [n8n Calendar runbook](../integrations/n8n/README.md#google-calendar-synchronization)
+to configure the workflow and Google OAuth credential. Map each participating
+Professional's `google_calendar_id` to the exact secondary calendar ID shown
+in Google Calendar settings. Configure Laravel with the workflow's HTTPS
+Production URL and the matching dedicated token:
+
+```dotenv
+GOOGLE_CALENDAR_SYNC_ENABLED=false
+N8N_GOOGLE_CALENDAR_SYNC_URL=https://n8n.example.invalid/webhook/appointment-assistant/google-calendar/sync
+LARAVEL_TO_N8N_CALENDAR_TOKEN=
+```
+
+Keep the gate off until the Developer completes the S16 provider configuration
+and is ready for controlled live verification. Disabled or invalid
+configuration leaves obligations in PostgreSQL without using attempts.
+The [Task 6 runtime checks](../integrations/n8n/README.md#pending-calendar-runtime-verification-in-task-6)
+cover the stored request body, OAuth refresh and the provider call limit.
+Apply the migrations, reload Laravel configuration and restart long-running
+processes after changing these values. Use `composer dev:calendar-worker` and
+`composer dev:scheduler` in separate terminals; `php artisan schedule:list`
+shows the Calendar scan.
 
 The Calendar Job runs once per queue delivery and has a 240-second timeout.
 Keep that timeout below the shared Redis reservation (`REDIS_QUEUE_RETRY_AFTER`,
@@ -214,10 +231,14 @@ php artisan calendar:sync:initialize --limit=100 --no-interaction
 For a Calendar incident, inspect `appointment_calendar_syncs` by
 `appointment_id`. Correlate `desired_audit_id`, `claimed_audit_id`,
 `attempt_count`, `claimed_until`, `next_attempt_at`, `provider_retry_until` and
-`last_error` with the structured Calendar warnings. If `in_flight_operation` is set, use its
-operation ID, timing, exact calendar/event IDs and expected ETag to investigate
-the provider result and ownership. Check for access failures or external moves
-before interpreting a missing event. An absent read or unchanged ETag alone
+`last_error` with the structured Calendar warnings. Transport warnings include
+the operation ID, provider status when known, and a normalized reason. If
+`in_flight_operation` is set, use its operation ID, timing, exact calendar/event
+IDs and expected ETag to investigate the provider result and ownership. Check
+for access failures or external moves before interpreting a missing event.
+An exact cancelled event still needs verified ownership and calendar access.
+A correlated `deadline_elapsed` from pre-dispatch validation is retryable.
+A timeout after possible dispatch, an absent read or an unchanged ETag alone
 cannot settle an uncertain mutation.
 
 Once access or routing is corrected or the provider outcome can be verified,

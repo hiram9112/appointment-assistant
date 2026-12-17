@@ -1,4 +1,6 @@
-# WhatsApp transport in n8n
+# n8n integration runbook
+
+## WhatsApp transport
 
 Import [whatsapp-inbound.json](workflows/whatsapp-inbound.json) and
 [whatsapp-outbound.json](workflows/whatsapp-outbound.json) into the existing
@@ -394,6 +396,132 @@ to inspect a delivery using its delivery or attempt ID, correlate provider
 status and determine whether an Appointment operation already committed.
 Use Laravel's reconciliation and attempt budget for eligible work.
 
+## Google Calendar synchronization
+
+The [Calendar workflow](workflows/google-calendar-sync.json) is inactive on
+import. It accepts a dedicated authenticated POST from Laravel and performs one
+exact Calendar operation. Laravel owns the Appointment, synchronization
+decisions, retries and recovery. Keep `GOOGLE_CALENDAR_SYNC_ENABLED=false`
+until the Developer's [S16 live verification](../../docs/plans/v1/slices/S16-google-calendar-synchronization.md#task-6--live-verification-and-milestone-4-checkpoint).
+
+### OAuth and workflow configuration
+
+**Developer:** Use separate Cloud projects, OAuth clients, n8n credentials,
+machine tokens and dedicated secondary calendars for development and production.
+The Google account connected to n8n should own the mapped calendars. Share a
+Professional's assigned calendar with read-only permissions. Do not map
+primary or publicly shared calendars.
+
+1. Enable the Google Calendar API. In Google Auth Platform, configure the
+   audience and consent screen, then create a **Web application** OAuth client.
+   Register the exact HTTPS **OAuth Redirect URL** displayed by the n8n
+   credential. Declare `https://www.googleapis.com/auth/calendar.events.owned`
+   under **Data Access**. The workflow's event operations and minimal events
+   list probe use this scope; it does not need Calendar List or ACL access.
+2. Import the workflow into the self-hosted n8n baseline (`2.49.7`). On
+   **Receive Calendar request**, bind a dedicated **Header Auth** credential:
+   name `Authorization`, value `Bearer <LARAVEL_TO_N8N_CALENDAR_TOKEN>`.
+   On **Call Google Calendar once**, bind one **Google Calendar OAuth2 API**
+   credential. Enter the client ID and secret, enable **Custom Scopes**, set
+   **Enabled Scopes** to the owned-events scope above, and connect the owner
+   account. This credential requests offline access and n8n stores and
+   refreshes the token. Keep TLS certificate validation enabled.
+3. Development can use an **External / Testing** app with the owner listed as a
+   test user. Google expires refresh tokens for these Calendar grants after
+   seven days. For production, use an eligible Workspace/Cloud Identity
+   **Internal** app (organization-owned project; obtain admin approval where
+   required), or an **External / In production** app. For an external app,
+   check the scope classification and requirements in Google's Verification
+   Center; complete applicable brand and sensitive-scope verification unless
+   the deployment qualifies for a
+   [documented exception](https://developers.google.com/identity/protocols/oauth2/production-readiness/sensitive-scope-verification#exceptions).
+   Plan for authorized domain ownership, public app/privacy-policy links and
+   scope justification when verification is required. Connect the production
+   credential after publishing the consent configuration so it obtains a
+   production refresh token.
+4. Use n8n's stored binary data mode (the baseline defaults to `filesystem`
+   for regular executions and `database` for queue mode). **Prepare single-use
+   request body** stores a stream for the HTTP Request node, including a
+   zero-byte body for GET and DELETE. The workflow relies on n8n refreshing
+   an expired token after a Google `401` without replaying the single-use
+   Calendar request. Laravel schedules the next attempt. An inline binary body
+   is rejected before provider I/O because it would allow the OAuth helper to
+   replay the request.
+   Keep Calendar execution history and progress disabled and protect the n8n
+   storage, credentials and encryption key.
+5. In Task 6, publish the configured workflow and use its actual HTTPS
+   **Production URL** for `N8N_GOOGLE_CALENDAR_SYNC_URL`. Turn off proxy retries
+   for the webhook and keep clocks synchronized. The Google HTTP timeout is
+   at most 20 seconds, n8n execution is capped at 25 seconds, and Laravel
+   connects within 10 seconds and waits at most 30 seconds total. Confirm that
+   the proxy and n8n queue fit those budgets. Complete the
+   [backend setup and recovery procedures](../../backend/README.md#calendar-synchronization-and-recovery).
+
+### Calendar webhook contract and incidents
+
+Laravel sends a UUID `operation_id`, `operation`, decimal string `sync_id`
+and `audit_id`, `calendar_id`, nullable `event_id`, nullable `expected_etag`,
+Unix-seconds `deadline_at`, and nullable managed `event`. Invalid or expired
+requests return HTTP `400` or `408` before provider I/O. n8n rechecks the
+deadline after preparing the stored body and at HTTP Request URL evaluation.
+A correlated `408 deadline_elapsed` proves no Calendar request was initiated
+and lets Laravel authorize a fresh attempt. A timeout once dispatch may have
+begun leaves the outcome uncertain. For Google outcomes,
+n8n returns HTTP `200` with the original operation and correlation ID,
+`provider_status` (nullable), `outcome`, a safe `reason` (nullable), and
+`retry_after_seconds` when usable. It returns evidence only for the addressed
+event, an exact successful deletion, or the calendar's writable access.
+
+| Operation | Google request | Required evidence or behavior |
+| --- | --- | --- |
+| `get_event` | GET exact event | Event ID and ETag for a live event; an exact cancelled event is returned as received, even without an ETag |
+| `insert_event` | POST to events | Uses Laravel's event ID; returns that ID and its ETag |
+| `update_event` | PATCH exact event | Forwards `If-Match`; requires the same event ID and a new ETag |
+| `delete_event` | DELETE exact event | Forwards `If-Match`; only an empty `204` confirms removal directly |
+| `probe_calendar` | GET events, `maxResults=1`, `fields=kind,accessRole` | Only returns an accessibility flag for `owner` or `writer`; no event content |
+
+A rate-limited `403` is retryable; an unrecognized `403` or a transient or
+malformed response is uncertain. An event `404` or a `410` with Google's
+`deleted` reason can lead to read-back and probing; it is not confirmation
+that a conditional deletion succeeded. Do not replay a Calendar execution
+from n8n.
+
+For a cancelled event, Laravel verifies the private ownership marker and
+`organizer.self` before corroborating absence with a calendar probe. A minimal
+tombstone or one that does not confirm ownership leaves the stored event
+identity and unresolved evidence in place for investigation.
+
+If OAuth refresh fails, check whether the owner revoked consent, a development
+grant expired, the OAuth client changed, or a Workspace policy blocked the
+grant. Restore Calendar API access or reconnect the affected environment's
+credential as the calendar owner. If scope or client changed, obtain a fresh
+offline grant. Verify access with a calendar probe in the controlled
+environment, then use the backend reconciliation command for the affected
+Appointment. To rotate the machine credential, update n8n Header Auth and the
+Laravel environment together and restart long-running processes.
+
+Provider references: [Calendar scopes](https://developers.google.com/workspace/calendar/api/auth),
+[provider errors](https://developers.google.com/workspace/calendar/api/guides/errors),
+and [Google OAuth refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration).
+
+### Pending Calendar runtime verification in Task 6
+
+The contract tests exercise workflow code and routing with synthetic data.
+They do not run the n8n HTTP Request node or verify Google OAuth behavior.
+During Task 6, use the deployed n8n version, the configured stored binary mode
+and dedicated test calendars to verify:
+
+- GET and conditional DELETE reach Calendar with zero-byte binary request
+  bodies and return the expected responses.
+- An expired access token with a valid offline grant triggers an automatic
+  refresh after Google's `401`; n8n does not replay the Calendar API call.
+- The next Laravel-authorized request uses the refreshed credential and
+  succeeds without reconnecting the OAuth credential.
+- Provider request evidence shows at most one Calendar API call per
+  authorized webhook request, including the refresh case. Count Calendar API
+  calls separately from the OAuth token exchange and record the results
+  without retaining tokens or Appointment payloads.
+
 ## Verification
 
 Use Node.js 24, the version used in CI. From the repository root, run:
@@ -407,10 +535,10 @@ before opening or updating a pull request that changes the workflow exports,
 the test suite, or the Laravel–n8n contract.
 
 The tests exercise the committed node code and connections with synthetic
-events and responses, including all four Professional templates, the Customer
-reminder template, and their shared status callback contract. They require no
-package installation, running services, or credentials. The Developer verifies
-template approval and live delivery separately.
+events and responses, including WhatsApp templates and status callbacks and the
+five Calendar operations. They require no package installation, running
+services, or credentials. Workflow import, OAuth refresh and live delivery
+with real providers are verified separately.
 
 The Developer accepted S13 for development after the
 [Task 8 live smoke test](../../docs/plans/v1/slices/S13-whatsapp-transport.md#live-verification-developer).

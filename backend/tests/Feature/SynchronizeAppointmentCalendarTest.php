@@ -14,9 +14,12 @@ use App\Models\Appointment;
 use App\Models\AppointmentAudit;
 use App\Models\AppointmentCalendarSync;
 use App\Models\Professional;
+use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\DatabaseTruncation;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Fixtures\FakeCalendarSyncTransport;
 use Tests\TestCase;
@@ -660,6 +663,67 @@ class SynchronizeAppointmentCalendarTest extends TestCase
         $this->assertSame($tombstone, $transport->events[self::CalendarA][$original['id']]);
         $this->assertSame('confirmed', $transport->events[self::CalendarA][$sync->event_id]['status']);
         $this->assertSame($transport->events[self::CalendarA][$sync->event_id]['etag'], $sync->etag);
+    }
+
+    #[TestWith([true, ['self' => true], true], 'owned tombstone')]
+    #[TestWith([false, null, false], 'minimal tombstone')]
+    #[TestWith([true, null, false], 'missing organizer')]
+    #[TestWith([true, ['self' => false], false], 'organizer is not this calendar')]
+    public function test_n8n_transport_leaves_tombstone_ownership_and_recreation_to_the_engine(bool $hasPrivateProperties, ?array $organizer, bool $isOwned): void
+    {
+        $this->freezeSecond();
+        $sync = $this->syncRecord();
+        $fake = new FakeCalendarSyncTransport;
+        $this->engine($fake)->handle($sync->id);
+        $original = $this->assertPresent($fake, $sync);
+        $lastSyncedAuditId = $sync->last_synced_audit_id;
+        $tombstone = ['id' => $original['id'], 'status' => 'cancelled'];
+        if ($hasPrivateProperties) {
+            $tombstone['extendedProperties'] = $original['extendedProperties'];
+        }
+        if ($organizer !== null) {
+            $tombstone['organizer'] = $organizer;
+        }
+
+        $webhook = 'https://n8n.example.test/webhook/appointment-assistant/google-calendar/sync';
+        config(['calendar_sync.outbound_url' => $webhook, 'calendar_sync.outbound_token' => 'calendar-machine-token']);
+        Http::preventStrayRequests();
+        Http::fake([$webhook => function (Request $request) use ($tombstone): PromiseInterface {
+            $evidence = match (Operation::from($request['operation'])) {
+                Operation::GetEvent => ['event' => $tombstone],
+                Operation::ProbeCalendar => ['calendar_accessible' => true],
+                Operation::InsertEvent => ['event' => $request['event'] + [
+                    'kind' => 'calendar#event', 'id' => $request['event_id'], 'etag' => '"replacement"',
+                    'organizer' => ['self' => true],
+                ]],
+                default => $this->fail("Unexpected Calendar request: {$request['operation']}"),
+            };
+
+            return Http::response([
+                'operation_id' => $request['operation_id'], 'operation' => $request['operation'],
+                'provider_status' => 200, 'outcome' => 'succeeded', 'reason' => null,
+            ] + $evidence);
+        }]);
+
+        app(SynchronizeAppointmentCalendar::class)->handle($sync->id, reconcile: true);
+
+        $sync->refresh();
+        $operations = Http::recorded()->map(fn (array $exchange) => Operation::from($exchange[0]['operation']))->all();
+        $this->assertSame(CalendarRepresentationState::Present, $sync->representation_state);
+        $this->assertSame(self::CalendarA, $sync->calendar_id);
+        if ($isOwned) {
+            $this->assertSame([Operation::GetEvent, Operation::ProbeCalendar, Operation::InsertEvent], $operations);
+            $this->assertSame(AppointmentCalendarSyncState::Synced, $sync->state);
+            $this->assertNotSame($original['id'], $sync->event_id);
+            $this->assertSame('"replacement"', $sync->etag);
+        } else {
+            $this->assertSame([Operation::GetEvent], $operations);
+            $this->assertSame(AppointmentCalendarSyncState::Failed, $sync->state);
+            $this->assertSame('calendar_event_ownership_unverified', $sync->last_error);
+            $this->assertSame($original['id'], $sync->event_id);
+            $this->assertSame($original['etag'], $sync->etag);
+            $this->assertSame($lastSyncedAuditId, $sync->last_synced_audit_id);
+        }
     }
 
     #[TestWith([false], 'cancellation')]

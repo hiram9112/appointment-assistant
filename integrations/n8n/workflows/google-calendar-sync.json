@@ -1,0 +1,198 @@
+{
+  "name": "Appointment Assistant - Google Calendar synchronization",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "executionTimeout": 25,
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "nodes": [
+    {
+      "id": "65238e46-a254-4efb-9255-b8ddfaa669d1",
+      "name": "Receive Calendar request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [0, 0],
+      "webhookId": "205daba9-a2e4-4af0-9b76-7eedc831b389",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "appointment-assistant/google-calendar/sync",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "87997ce1-39a4-4e27-a21e-8aa989bcda4f",
+      "name": "Validate Calendar request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const request = $json.body;\nconst routes = new Map([\n  ['get_event', 'GET'], ['insert_event', 'POST'], ['update_event', 'PATCH'],\n  ['delete_event', 'DELETE'], ['probe_calendar', 'GET'],\n]);\nconst object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);\nconst text = (value) => typeof value === 'string' && value.trim() !== '' && !value.includes('\\0');\nconst reference = (value) => typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && !/\\s/.test(value);\nconst operationId = typeof request?.operation_id === 'string' && request.operation_id.length === 36\n  && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request.operation_id)\n  ? request.operation_id : null;\nconst operation = routes.has(request?.operation) ? request.operation : null;\nconst reject = (httpStatus, reason) => ({ json: {\n  valid: false, httpStatus, response: { operation_id: operationId, operation, provider_status: null, outcome: 'rejected', reason },\n} });\nconst invalid = () => reject(400, 'invalid_request');\n\nconst calendarId = request?.calendar_id;\nconst contentType = $json.headers?.['content-type'];\nif (typeof contentType !== 'string' || !/^application\\/json(?:\\s*;|$)/i.test(contentType)\n    || !object(request) || !operationId || !operation || !reference(request.sync_id) || !reference(request.audit_id)\n    || !text(calendarId) || [...calendarId].length > 255 || !calendarId.isWellFormed()\n    || /[\\x00-\\x20\\x7f]/.test(calendarId) || ['primary', '.', '..'].includes(calendarId.toLowerCase())\n    || !Number.isSafeInteger(request.deadline_at)) {\n  return invalid();\n}\nconst remaining = request.deadline_at * 1000 - Date.now();\nif (remaining <= 1000) return reject(408, 'deadline_elapsed');\nif (remaining > 30000) return invalid();\n\nconst probe = operation === 'probe_calendar';\nconst insert = operation === 'insert_event';\nconst writesEvent = insert || operation === 'update_event';\nconst conditional = operation === 'update_event' || operation === 'delete_event';\nconst eventId = request.event_id;\nconst etag = request.expected_etag;\nif ((probe ? eventId !== null : typeof eventId !== 'string' || !/^[a-v0-9]{5,1024}$/.test(eventId) || /\\s/.test(eventId))\n    || (conditional ? typeof etag !== 'string' || !/^\"[^\"\\x00-\\x20\\x7f]+\"$/.test(etag) || /[\\r\\n]/.test(etag) : etag !== null)\n    || (writesEvent ? !object(request.event) : request.event !== null)) {\n  return invalid();\n}\n\nlet body = null;\nif (writesEvent) {\n  const { summary, description, start, end, status, colorId, transparency, extendedProperties, reminders, attendees } = request.event;\n  const timed = (value) => object(value) && text(value.timeZone) && typeof value.dateTime === 'string'\n    && /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:Z|[+-]\\d{2}:\\d{2})$/.test(value.dateTime)\n    && Number.isFinite(Date.parse(value.dateTime));\n  const properties = extendedProperties?.private;\n  if (!text(summary) || !text(description) || !timed(start) || !timed(end) || Date.parse(start.dateTime) >= Date.parse(end.dateTime)\n      || status !== 'confirmed' || !['9', '10', '11'].includes(colorId) || !['opaque', 'transparent'].includes(transparency)\n      || !object(properties) || properties.owner !== 'appointment-assistant' || !reference(properties.appointment_id)\n      || properties.calendar_id !== calendarId || properties.event_id !== eventId || properties.audit_id !== request.audit_id\n      || reminders?.useDefault !== false || !Array.isArray(reminders.overrides) || reminders.overrides.length !== 0\n      || !Array.isArray(attendees) || attendees.length !== 0 || Object.hasOwn(request.event, 'id')) {\n    return invalid();\n  }\n  body = {\n    ...(insert ? { id: eventId } : {}), summary, description, status, colorId, transparency,\n    start: { dateTime: start.dateTime, timeZone: start.timeZone },\n    end: { dateTime: end.dateTime, timeZone: end.timeZone },\n    extendedProperties: { private: {\n      owner: properties.owner, appointment_id: properties.appointment_id, calendar_id: calendarId, event_id: eventId, audit_id: request.audit_id,\n    } },\n    reminders: { useDefault: false, overrides: [] }, attendees: [],\n  };\n}\n\nconst collection = 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(calendarId) + '/events';\nconst exact = probe || insert ? collection : collection + '/' + encodeURIComponent(eventId);\nconst query = [];\nif (probe) {\n  query.push('maxResults=1', 'fields=' + encodeURIComponent('kind,accessRole'));\n} else if (operation !== 'delete_event') {\n  query.push('fields=' + encodeURIComponent('kind,id,etag,status,summary,description,colorId,start(dateTime,timeZone),end(dateTime,timeZone),transparency,extendedProperties(private),organizer(self),reminders(useDefault,overrides),attendees(self),attendeesOmitted'));\n}\nif (writesEvent || operation === 'delete_event') query.push('sendUpdates=none');\nconst headers = { Accept: 'application/json', ...(conditional ? { 'If-Match': etag } : {}) };\n\nreturn { json: {\n  valid: true, operationId, operation, eventId, etag, deadlineAt: request.deadline_at,\n  method: routes.get(operation), url: exact + (query.length ? '?' + query.join('&') : ''), headers,\n  requestBody: body === null ? '' : Buffer.from(JSON.stringify(body), 'utf8').toString('base64'),\n} };"
+      }
+    },
+    {
+      "id": "29a091a1-a2a5-4db4-beb1-d84ee2dbf4cb",
+      "name": "Valid Calendar request?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [440, 0],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 4 },
+          "conditions": [
+            {
+              "id": "bc8d1865-2271-4285-9011-35347ee64cf8",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b7baa35b-e996-4cb3-87be-cbabdc2046f8",
+      "name": "Prepare single-use request body",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.2,
+      "position": [660, -100],
+      "notes": "Use stored binary data so HTTP Request reads a single-use stream. On a Google 401, n8n refreshes the OAuth credential but cannot resend this body. Laravel decides what to do next.",
+      "retryOnFail": false,
+      "parameters": {
+        "operation": "toBinary",
+        "sourceProperty": "requestBody",
+        "binaryPropertyName": "requestBody",
+        "options": { "fileName": "calendar-request.json", "mimeType": "application/json" }
+      }
+    },
+    {
+      "id": "927fd9a0-81d2-48c8-9d8b-2e498d9ab52c",
+      "name": "Check Calendar deadline before dispatch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, -100],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const { operationId, operation, deadlineAt } = $('Validate Calendar request').first().json;\nif (deadlineAt * 1000 - Date.now() > 1000) {\n  return { json: { withinDeadline: true }, binary: $input.item.binary };\n}\nreturn { json: { withinDeadline: false, httpStatus: 408, response: {\n  operation_id: operationId, operation, provider_status: null, outcome: 'rejected', reason: 'deadline_elapsed',\n} } };"
+      }
+    },
+    {
+      "id": "8ae5b439-5393-41cb-85ec-452062d13851",
+      "name": "Within Calendar deadline?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [1100, -100],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 4 },
+          "conditions": [
+            {
+              "id": "46b8f28d-ea61-4083-8db9-5e1f7e247286",
+              "leftValue": "={{ $json.withinDeadline }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "81dabed1-b714-4f82-93ee-054a11eb9b40",
+      "name": "Call Google Calendar once",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [1320, -210],
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "={{ $('Validate Calendar request').first().json.method }}",
+        "url": "={{ $('Validate Calendar request').first().json.deadlineAt * 1000 - Date.now() <= 1000 ? 'calendar-deadline-before-dispatch' : ($binary.requestBody?.id ? $('Validate Calendar request').first().json.url : '') }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($('Validate Calendar request').first().json.headers) }}",
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "requestBody",
+        "options": {
+          "redirect": { "redirect": { "followRedirects": false } },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text",
+              "outputPropertyName": "body"
+            }
+          },
+          "timeout": "={{ Math.max(1, Math.min(20000, $('Validate Calendar request').first().json.deadlineAt * 1000 - Date.now() - 1000)) }}"
+        }
+      }
+    },
+    {
+      "id": "d85c7824-2cc4-438a-a0dc-cb44bf42db39",
+      "name": "Normalize Calendar outcome",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, -210],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const { operationId, operation, eventId, etag } = $('Validate Calendar request').first().json;\nconst status = Number.isInteger($json.statusCode) && $json.statusCode >= 100 && $json.statusCode <= 599 ? $json.statusCode : null;\nconst respond = (outcome, reason, evidence = {}, httpStatus = 200) => ({ json: { httpStatus, response: {\n  operation_id: operationId, operation, provider_status: status, outcome, reason, ...evidence,\n} } });\n// HTTP Request 4.5 returns this exact error-only item when it rejects our non-HTTP URL before dispatch.\n// A timeout after dispatch cannot produce this preflight error and stays uncertain.\nif (Object.keys($json).length === 1 && $json.error === 'Invalid URL: calendar-deadline-before-dispatch. URL must start with \"http\" or \"https\".') {\n  return respond('rejected', 'deadline_elapsed', {}, 408);\n}\nconst success = (evidence) => respond('succeeded', null, evidence);\nconst object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);\nconst rawBody = $json.body;\nlet body;\ntry {\n  body = JSON.parse(rawBody);\n} catch {\n  // The only successful response without JSON evidence is a 204 for an exact DELETE.\n}\nconst probe = operation === 'probe_calendar';\nconst readEvent = operation === 'get_event';\nconst insert = operation === 'insert_event';\nconst update = operation === 'update_event';\nconst remove = operation === 'delete_event';\nconst retryHeader = $json.headers?.['retry-after'];\nlet retryDelay;\nif (typeof retryHeader === 'string') {\n  const value = retryHeader.trim();\n  if (/^[0-9]+$/.test(value)) {\n    retryDelay = Number(value);\n  } else {\n    const date = new Date(value);\n    if (date.toUTCString() === value) retryDelay = Math.ceil((date.getTime() - Date.now()) / 1000);\n  }\n}\nconst delay = Number.isInteger(retryDelay) && retryDelay > 0 && retryDelay <= 2147483647\n  ? { retry_after_seconds: retryDelay } : {};\nconst fail = (outcome, reason) => respond(outcome, reason, delay);\n\nif (remove && status === 204 && (rawBody === undefined || rawBody === '')) {\n  return success({ removed_event_id: eventId });\n}\nif (object(body) && !Object.hasOwn(body, 'error') && (status === 200 || (status === 201 && insert))) {\n  if (probe && body.kind === 'calendar#events') {\n    if (['owner', 'writer'].includes(body.accessRole)) return success({ calendar_accessible: true });\n    if (['reader', 'freeBusyReader'].includes(body.accessRole)) return fail('rejected', 'calendar_not_writable');\n  } else if (readEvent && body.id === eventId && body.status === 'cancelled'\n      && (body.kind === 'calendar#event' || body.kind === undefined)) {\n    return success({ event: body });\n  } else if (!probe && !remove && body.kind === 'calendar#event' && body.id === eventId\n      && typeof body.etag === 'string' && /^\"[^\"\\x00-\\x20\\x7f]+\"$/.test(body.etag) && !/[\\r\\n]/.test(body.etag)\n      && [undefined, 'confirmed', 'tentative'].includes(body.status) && (!update || body.etag !== etag)) {\n    return success({ event: body });\n  }\n}\n\nif (status === null && $json.error?.failure?.cause === 'credential-invalid') {\n  return fail('rejected', 'authentication_failed');\n}\nconst error = body?.error;\nif (object(error) && error.code === status && !Object.hasOwn(body, 'id')) {\n  const reasons = Array.isArray(error.errors) ? error.errors.map((entry) => entry?.reason) : [];\n  const has = (...allowed) => reasons.some((reason) => allowed.includes(reason));\n  // A full 401 is surfaced after n8n refreshes the credential without resending the single-use body.\n  if (status === 401) return fail('retryable', 'authentication_refreshed');\n  if (status === 429 || (status === 403 && has('rateLimitExceeded', 'userRateLimitExceeded', 'quotaExceeded'))) {\n    return fail('retryable', 'rate_limited');\n  }\n  if (status === 403 && has('forbidden', 'insufficientPermissions', 'accessNotConfigured', 'forbiddenForNonOrganizer')) {\n    return fail('rejected', 'permission_denied');\n  }\n  if (status === 400 && has('badRequest', 'invalid', 'required')) return fail('rejected', 'provider_request_rejected');\n  if ((status === 404 && has('notFound')) || (status === 410 && !probe && has('deleted'))) {\n    return fail(readEvent || probe ? 'missing' : 'conflict', 'resource_missing');\n  }\n  if (insert && status === 409 && has('duplicate')) return fail('conflict', 'identity_conflict');\n  if ((update || remove) && status === 412 && has('conditionNotMet')) return fail('conflict', 'etag_conflict');\n}\n\nreturn fail('uncertain', 'provider_unverified');"
+      }
+    },
+    {
+      "id": "d30bf784-7c35-4c44-818f-b47da1e209dd",
+      "name": "Respond to Calendar worker",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [1760, 0],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.response) }}",
+        "options": { "responseCode": "={{ $json.httpStatus }}" }
+      }
+    }
+  ],
+  "connections": {
+    "Receive Calendar request": {
+      "main": [[{ "node": "Validate Calendar request", "type": "main", "index": 0 }]]
+    },
+    "Validate Calendar request": {
+      "main": [[{ "node": "Valid Calendar request?", "type": "main", "index": 0 }]]
+    },
+    "Valid Calendar request?": {
+      "main": [
+        [{ "node": "Prepare single-use request body", "type": "main", "index": 0 }],
+        [{ "node": "Respond to Calendar worker", "type": "main", "index": 0 }]
+      ]
+    },
+    "Prepare single-use request body": {
+      "main": [[{ "node": "Check Calendar deadline before dispatch", "type": "main", "index": 0 }]]
+    },
+    "Check Calendar deadline before dispatch": {
+      "main": [[{ "node": "Within Calendar deadline?", "type": "main", "index": 0 }]]
+    },
+    "Within Calendar deadline?": {
+      "main": [
+        [{ "node": "Call Google Calendar once", "type": "main", "index": 0 }],
+        [{ "node": "Respond to Calendar worker", "type": "main", "index": 0 }]
+      ]
+    },
+    "Call Google Calendar once": {
+      "main": [[{ "node": "Normalize Calendar outcome", "type": "main", "index": 0 }]]
+    },
+    "Normalize Calendar outcome": {
+      "main": [[{ "node": "Respond to Calendar worker", "type": "main", "index": 0 }]]
+    }
+  }
+}

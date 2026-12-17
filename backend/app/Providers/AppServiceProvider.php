@@ -4,7 +4,7 @@ namespace App\Providers;
 
 use App\Application\Appointment\AppointmentCalendarSyncReady;
 use App\Application\Appointment\CalendarSyncTransport;
-use App\Application\Appointment\DisabledCalendarSyncTransport;
+use App\Application\Appointment\N8nCalendarSyncTransport;
 use App\Application\Appointment\SynchronizeAppointmentCalendar;
 use App\Application\Availability\AppointmentOccupancy;
 use App\Application\Availability\PostgresAppointmentOccupancy;
@@ -26,7 +26,7 @@ class AppServiceProvider extends ServiceProvider
     {
         $this->app->bind(AppointmentOccupancy::class, PostgresAppointmentOccupancy::class);
         $this->app->bind(WhatsAppTransport::class, N8nWhatsAppTransport::class);
-        $this->app->bind(CalendarSyncTransport::class, DisabledCalendarSyncTransport::class);
+        $this->app->bind(CalendarSyncTransport::class, N8nCalendarSyncTransport::class);
     }
 
     /**
