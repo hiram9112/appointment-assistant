@@ -100,6 +100,11 @@ Start the Laravel development server from `backend/`:
 php artisan serve
 ```
 
+For remote n8n access to the local Laravel server, follow the
+[development SSH reverse tunnel procedure](../integrations/n8n/README.md#development-ssh-reverse-tunnel).
+Outbound Calendar synchronization and the intended production deployment do
+not require the tunnel.
+
 ### Redis workers and scheduler
 
 After running the backend migrations, start these processes in separate
@@ -112,8 +117,8 @@ composer dev:calendar-worker  # calendar-sync queue
 composer dev:scheduler        # Conversation, WhatsApp and Calendar reconciliation
 ```
 
-For WhatsApp, run both workers and follow the [n8n runbook](../integrations/n8n/README.md#local-development-runtime)
-to configure the workflows and development HTTPS tunnel.
+For WhatsApp, run the Conversation and WhatsApp workers and follow the
+[n8n runbook](../integrations/n8n/README.md#import-and-configure) to configure the workflows.
 The [S13 runtime approval](../docs/plans/v1/slices/S13-whatsapp-transport.md#local-runtime-verification)
 covers this development setup and the reconciliation, timeout, claim and retry
 settings below.
@@ -191,11 +196,11 @@ N8N_GOOGLE_CALENDAR_SYNC_URL=https://n8n.example.invalid/webhook/appointment-ass
 LARAVEL_TO_N8N_CALENDAR_TOKEN=
 ```
 
-Keep the gate off until the Developer completes the S16 provider configuration
-and is ready for controlled live verification. Disabled or invalid
-configuration leaves obligations in PostgreSQL without using attempts.
-The [Task 6 runtime checks](../integrations/n8n/README.md#pending-calendar-runtime-verification-in-task-6)
-cover the stored request body, OAuth refresh and the provider call limit.
+Keep the gate off until provider configuration is complete for the target
+environment and the Developer is ready for controlled live verification.
+Disabled or invalid configuration leaves obligations in PostgreSQL without
+using attempts. See the [Calendar verification record](../integrations/n8n/README.md#calendar-verification-record)
+for live results and accepted verification limitations.
 Apply the migrations, reload Laravel configuration and restart long-running
 processes after changing these values. Use `composer dev:calendar-worker` and
 `composer dev:scheduler` in separate terminals; `php artisan schedule:list`

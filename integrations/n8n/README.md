@@ -79,7 +79,9 @@ long-running workers after changing it.
 
 In inbound **Forward to Laravel**, replace only the
 `https://laravel.example.invalid` origin in the URL expression with the
-approved HTTPS origin. Keep the two fixed destinations:
+approved HTTPS origin. For a remote n8n instance forwarding to a local
+development server, use the [development SSH reverse tunnel](#development-ssh-reverse-tunnel).
+Keep the two fixed destinations:
 
 | Laravel path | Successful response |
 | --- | --- |
@@ -209,16 +211,30 @@ reconciliation runs every 30 seconds; Conversation reconciliation runs every
 minute. See the [backend timing table](../../backend/README.md#whatsapp-delivery-timings)
 for the worker, Redis reservation, claim and retry limits.
 
-For development, reuse the SSH reverse tunnel from Task 1. For example, with
-Laravel listening locally on `127.0.0.1:8000` and a host-side Caddy on the VPS:
+### Development SSH reverse tunnel
+
+The tunnel is required when the remote n8n instance needs to reach the local
+Laravel development server, for example to forward WhatsApp messages and status
+callbacks. Outbound Google Calendar synchronization (Laravel → n8n → Google)
+does not use the tunnel. The intended production deployment uses its own
+Laravel endpoint and does not require the development tunnel.
+
+Start Laravel on `127.0.0.1:8000` as shown above. Use an SSH account on the
+remote server that is authorized for remote TCP forwarding. From the local
+development machine, replace `ssh-user@ssh-host.example.invalid` with the SSH
+destination and keep this command running while testing:
 
 ```bash
-ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:18080:127.0.0.1:8000 user@vps.example.invalid
+ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:18080:127.0.0.1:8000 ssh-user@ssh-host.example.invalid
 ```
 
-On the VPS, have Caddy terminate TLS at an approved development hostname and
-proxy only the two integration paths, preserving the POST body and
-`Authorization` header. For a host-side Caddy, replace the example hostname:
+The remote loopback listener on port `18080` forwards to Laravel's local port
+`8000`. Configure DNS for an approved development hostname to resolve to the
+remote proxy. Set that HTTPS origin in **Forward to Laravel** and bind its
+matching [Header Auth credential](#import-and-configure). On the remote server,
+have Caddy terminate TLS with a valid certificate and proxy only the two
+integration paths, preserving the POST body and `Authorization` header. For
+host-side Caddy, replace `laravel.example.invalid` in this example:
 
 ```caddyfile
 laravel.example.invalid {
@@ -237,6 +253,9 @@ laravel.example.invalid {
 
 If Caddy runs in Docker and cannot reach host loopback, use an approved
 private route from Caddy to the tunnel. Keep the tunnel listener private.
+
+### WhatsApp proxy requirements
+
 Use valid TLS certificates in both directions and preserve Meta's raw POST
 body and signature header on the n8n route.
 Disable proxy retries for the outbound send webhook. The Graph request has
@@ -399,10 +418,10 @@ Use Laravel's reconciliation and attempt budget for eligible work.
 ## Google Calendar synchronization
 
 The [Calendar workflow](workflows/google-calendar-sync.json) is inactive on
-import. It accepts a dedicated authenticated POST from Laravel and performs one
-exact Calendar operation. Laravel owns the Appointment, synchronization
-decisions, retries and recovery. Keep `GOOGLE_CALENDAR_SYNC_ENABLED=false`
-until the Developer's [S16 live verification](../../docs/plans/v1/slices/S16-google-calendar-synchronization.md#task-6--live-verification-and-milestone-4-checkpoint).
+import. It routes a dedicated authenticated POST from Laravel to a single
+Calendar operation. Laravel owns the Appointment, synchronization decisions,
+retries and recovery. Keep `GOOGLE_CALENDAR_SYNC_ENABLED=false` until the
+workflow and backend are configured for the target environment.
 
 ### OAuth and workflow configuration
 
@@ -442,14 +461,13 @@ primary or publicly shared calendars.
 4. Use n8n's stored binary data mode (the baseline defaults to `filesystem`
    for regular executions and `database` for queue mode). **Prepare single-use
    request body** stores a stream for the HTTP Request node, including a
-   zero-byte body for GET and DELETE. The workflow relies on n8n refreshing
-   an expired token after a Google `401` without replaying the single-use
-   Calendar request. Laravel schedules the next attempt. An inline binary body
-   is rejected before provider I/O because it would allow the OAuth helper to
-   replay the request.
+   zero-byte body for GET and DELETE. The single-use body is intended to prevent
+   Calendar request replay during n8n's OAuth refresh after a Google `401`.
+   Laravel schedules the next attempt. An inline binary body is rejected before
+   provider I/O because it would allow the OAuth helper to replay the request.
    Keep Calendar execution history and progress disabled and protect the n8n
    storage, credentials and encryption key.
-5. In Task 6, publish the configured workflow and use its actual HTTPS
+5. Publish the configured workflow and use its actual HTTPS
    **Production URL** for `N8N_GOOGLE_CALENDAR_SYNC_URL`. Turn off proxy retries
    for the webhook and keep clocks synchronized. The Google HTTP timeout is
    at most 20 seconds, n8n execution is capped at 25 seconds, and Laravel
@@ -504,23 +522,11 @@ Provider references: [Calendar scopes](https://developers.google.com/workspace/c
 [provider errors](https://developers.google.com/workspace/calendar/api/guides/errors),
 and [Google OAuth refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration).
 
-### Pending Calendar runtime verification in Task 6
+### Calendar verification record
 
-The contract tests exercise workflow code and routing with synthetic data.
-They do not run the n8n HTTP Request node or verify Google OAuth behavior.
-During Task 6, use the deployed n8n version, the configured stored binary mode
-and dedicated test calendars to verify:
-
-- GET and conditional DELETE reach Calendar with zero-byte binary request
-  bodies and return the expected responses.
-- An expired access token with a valid offline grant triggers an automatic
-  refresh after Google's `401`; n8n does not replay the Calendar API call.
-- The next Laravel-authorized request uses the refreshed credential and
-  succeeds without reconnecting the OAuth credential.
-- Provider request evidence shows at most one Calendar API call per
-  authorized webhook request, including the refresh case. Count Calendar API
-  calls separately from the OAuth token exchange and record the results
-  without retaining tokens or Appointment payloads.
+See the [S16 live verification results](../../docs/plans/v1/slices/S16-google-calendar-synchronization.md#live-verification-on-2026-12-17)
+and the [accepted residual external verification limitations](../../docs/plans/v1/slices/S16-google-calendar-synchronization.md#accepted-residual-external-verification-limitations)
+for the distinction between automated contract coverage and deployed workflow observations.
 
 ## Verification
 

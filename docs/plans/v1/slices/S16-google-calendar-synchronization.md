@@ -1,6 +1,6 @@
 # S16 — Google Calendar synchronization
 
-**Status:** Active  
+**Status:** Done\
 **Depends on:** S05, S07, S08, S09, S13  
 **Covers:** FR-09; BR-10; BR-12
 
@@ -628,6 +628,31 @@ node --test integrations/n8n/workflows.test.cjs
 
 Complete the existing applicable Milestone 4 validation and regression checks.
 
+### Final automated verification record
+
+| Check | Result |
+| --- | --- |
+| Full backend suite (`COMPOSER_PROCESS_TIMEOUT=0 composer test`) | 1,282 tests passed, 12,097 assertions against PostgreSQL and Redis |
+| Focused Calendar synchronization suite | 45 tests passed, 750 assertions |
+| `composer lint` | Passed |
+| `composer validate` | Passed |
+| `node --test integrations/n8n/workflows.test.cjs` (Node.js 24.15.0) | 18 tests passed, covering Calendar and existing WhatsApp workflow contracts |
+| `php artisan schedule:list --no-interaction --env=testing` | Calendar and Conversation reconciliation every minute; WhatsApp delivery reconciliation every 30 seconds |
+| `composer dev:calendar-worker -- --stop-when-empty` and `composer dev:whatsapp-worker -- --stop-when-empty` | Both started and stopped cleanly on separate empty Redis queues with isolated test prefixes |
+| `pnpm lint` and `pnpm build` in `public-web` | Passed |
+| `git diff --check` | Passed |
+
+The full backend suite includes Calendar and WhatsApp runtime recovery with
+provider fakes and the S13–S15 regressions for Conversations, Professional
+notifications and Customer reminders. The previously completed worker, scheduler
+and public-web checks remain valid.
+
+### Dependency maintenance
+
+The separate `composer audit --locked --no-interaction` check failed with 26
+advisories across seven packages. These remain a maintenance concern separate
+from S16 acceptance. Dependencies were unchanged.
+
 ## [Developer] — Provider configuration
 
 Following the integration runbook:
@@ -662,9 +687,48 @@ Do not use personal primary calendars or publicly shared calendars.
 
 Record verification results and any residual external limitations.
 
-Review the deferred S15 live reminder verification separately. Its previously accepted limitation does not block S16.
+### Live verification on 2026-12-17
 
-Do not mark unexecuted live scenarios as verified.
+The Developer verified the following in the deployed workflow using dedicated
+test calendars:
+
+- Appointment creation, rescheduling, Professional reassignment and cancellation.
+- Both attendance outcomes: completed and no-show.
+- Correct event descriptions, Business-local date and time formatting, and status colors.
+- Individual read-only Professional calendar access and combined Business calendar visibility.
+- Explicit reconciliation restored manually modified events and recreated manually deleted events.
+- Synchronization recovered automatically after a Calendar worker interruption.
+- After multiple Appointment changes during the interruption, synchronization
+  converged to the latest authoritative Appointment revision.
+- Synchronization recovered automatically after a Google Calendar HTTP `401`
+  response without manual credential reconnection.
+- No duplicate managed events were observed in the tested scenarios.
+
+### Accepted residual external verification limitations
+
+The automated n8n contract tests exercise workflow code and routing with
+synthetic data. They do not execute the deployed HTTP Request node or observe
+Google OAuth behavior. The remaining limits of the live evidence are:
+
+- The exact number of outgoing Calendar HTTP requests during n8n's internal
+  OAuth refresh process was not independently measured.
+- Successful GET and conditional DELETE operations were observed, but their
+  zero-byte request bodies were not independently inspected at the network level.
+- Automated contract tests cover deadline rejection, including expiration
+  between initial validation and provider dispatch. These cases were not
+  deliberately reproduced in the deployed workflow.
+
+The Developer accepted these limitations on December 18, 2026, without
+requiring further implementation or runtime instrumentation.
+
+### Deferred S15 live reminder verification
+
+The [S15 verification record](S15-customer-reminders.md#accepted-residual-external-verification-limitation)
+last recorded Meta template approval as pending. Scheduled delivery and actual
+Customer receipt were not verified live. The Developer previously accepted this
+limitation, and the [deferred smoke test](S15-customer-reminders.md#deferred-verification-checklist)
+remains a separate Developer verification obligation and does not block S16 or
+the Milestone 4 checkpoint.
 
 ---
 
@@ -683,6 +747,6 @@ S16 is complete when:
 - Live verification results and any residual limitations are reviewed and accepted by the Developer.
 - Configuration and operational recovery procedures are documented.
 
-Update the V1 roadmap only after Developer acceptance.
-
-Do not implement subsequent slices.
+The Developer accepted S16 and the Milestone 4 checkpoint on December 18,
+2026. S16 is **Done** with the
+[accepted residual external verification limitations](#accepted-residual-external-verification-limitations).

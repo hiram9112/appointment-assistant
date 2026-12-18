@@ -18,8 +18,8 @@ final class AppointmentCalendarEvent
         $service = $appointment->service->name;
         $professional = $appointment->professional->display_name
             ?? $appointment->professional->first_name.' '.$appointment->professional->last_name;
-        $start = $appointment->starts_at->setTimezone($timezone)->format(DATE_ATOM);
-        $end = $appointment->ends_at->setTimezone($timezone)->format(DATE_ATOM);
+        $start = $appointment->starts_at->setTimezone($timezone)->format('d/m/Y H:i');
+        $end = $appointment->ends_at->setTimezone($timezone)->format('d/m/Y H:i');
 
         [$color, $transparency] = match ($appointment->status) {
             'confirmed' => ['9', 'opaque'],
@@ -33,8 +33,9 @@ final class AppointmentCalendarEvent
                 "Customer: $customer",
                 "Service: $service",
                 "Professional: $professional",
-                "Appointment start: $start ($timezone)",
-                "Appointment end: $end ($timezone)",
+                "Appointment start: $start",
+                "Appointment end: $end",
+                "Time zone: $timezone",
                 "Status: {$appointment->status}",
                 "Appointment ID: {$appointment->id}",
             ]),

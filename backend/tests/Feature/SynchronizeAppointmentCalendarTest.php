@@ -40,7 +40,7 @@ class SynchronizeAppointmentCalendarTest extends TestCase
     public function test_event_uses_local_times_across_spring_dst_and_persisted_buffers(): void
     {
         $sync = $this->syncRecord([
-            'starts_at' => '2030-03-10 07:10:00+00:00',
+            'starts_at' => '2030-03-10 06:55:00+00:00',
             'ends_at' => '2030-03-10 07:30:00+00:00',
             'buffer_before_minutes' => 25,
             'buffer_after_minutes' => 15,
@@ -57,14 +57,15 @@ class SynchronizeAppointmentCalendarTest extends TestCase
         $event = $this->assertPresent($transport, $sync);
         $this->assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', $event['id']);
         $this->assertSame('Consultation — Ana Torres', $event['summary']);
-        $this->assertSame(['dateTime' => '2030-03-10T01:45:00-05:00', 'timeZone' => 'America/New_York'], $event['start']);
+        $this->assertSame(['dateTime' => '2030-03-10T01:30:00-05:00', 'timeZone' => 'America/New_York'], $event['start']);
         $this->assertSame(['dateTime' => '2030-03-10T03:45:00-04:00', 'timeZone' => 'America/New_York'], $event['end']);
         $this->assertSame(implode("\n", [
             'Customer: Ana Torres',
             'Service: Consultation',
             'Professional: Mara',
-            'Appointment start: 2030-03-10T03:10:00-04:00 (America/New_York)',
-            'Appointment end: 2030-03-10T03:30:00-04:00 (America/New_York)',
+            'Appointment start: 10/03/2030 01:55',
+            'Appointment end: 10/03/2030 03:30',
+            'Time zone: America/New_York',
             'Status: confirmed',
             "Appointment ID: {$appointment->id}",
         ]), $event['description']);
@@ -99,7 +100,29 @@ class SynchronizeAppointmentCalendarTest extends TestCase
         $event = $this->assertPresent($transport, $sync);
         $this->assertSame('2030-11-03T01:40:00-04:00', $event['start']['dateTime']);
         $this->assertSame('2030-11-03T01:30:00-05:00', $event['end']['dateTime']);
-        $this->assertStringContainsString('Appointment start: 2030-11-03T01:10:00-05:00', $event['description']);
+        $this->assertStringContainsString("Appointment start: 03/11/2030 01:10\n", $event['description']);
+    }
+
+    public function test_event_description_shows_each_local_date_for_an_appointment_crossing_midnight(): void
+    {
+        $sync = $this->syncRecord([
+            'starts_at' => '2030-07-14 21:50:00+00:00',
+            'ends_at' => '2030-07-14 22:20:00+00:00',
+            'buffer_before_minutes' => 15,
+            'buffer_after_minutes' => 20,
+        ]);
+        $sync->appointment->service->business->update(['timezone' => 'Europe/Madrid']);
+        $transport = new FakeCalendarSyncTransport;
+
+        $this->engine($transport)->handle($sync->id);
+
+        $event = $this->assertPresent($transport, $sync);
+        $this->assertStringContainsString(
+            "Appointment start: 14/07/2030 23:50\nAppointment end: 15/07/2030 00:20\nTime zone: Europe/Madrid\n",
+            $event['description'],
+        );
+        $this->assertSame(['dateTime' => '2030-07-14T23:35:00+02:00', 'timeZone' => 'Europe/Madrid'], $event['start']);
+        $this->assertSame(['dateTime' => '2030-07-15T00:40:00+02:00', 'timeZone' => 'Europe/Madrid'], $event['end']);
     }
 
     #[TestWith(['completed', '10'])]
