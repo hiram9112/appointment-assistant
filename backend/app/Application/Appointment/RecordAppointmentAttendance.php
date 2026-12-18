@@ -12,6 +12,7 @@ final class RecordAppointmentAttendance
     public function __construct(
         private AppendAppointmentAudit $audit,
         private RecordCustomerReminders $reminders,
+        private RecordAppointmentCalendarSync $calendarSync,
     ) {}
 
     /** Actor and source identify a trusted application caller; they do not authorize it. */
@@ -41,6 +42,7 @@ final class RecordAppointmentAttendance
             $appointment->refresh();
             $audit = $this->audit->handle($appointment, $outcome, $actorType, $actorId, $source, $before, $this->snapshot($appointment), false, $operationTime);
             $this->reminders->handle($business, $audit, $operationTime);
+            $this->calendarSync->handle($audit);
 
             return $appointment;
         }, attempts: 3);

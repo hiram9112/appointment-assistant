@@ -52,6 +52,10 @@
             "Composer\\Config::disableProcessTimeout",
             "@php artisan queue:work redis --queue=whatsapp-delivery --timeout=240 --tries=1 --no-interaction"
         ],
+        "dev:calendar-worker": [
+            "Composer\\Config::disableProcessTimeout",
+            "@php artisan queue:work redis --queue=calendar-sync --timeout=240 --tries=1 --no-interaction"
+        ],
         "dev:scheduler": [
             "Composer\\Config::disableProcessTimeout",
             "@php artisan schedule:work --no-interaction"

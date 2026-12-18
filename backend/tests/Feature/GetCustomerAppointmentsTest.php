@@ -27,7 +27,9 @@ class GetCustomerAppointmentsTest extends TestCase
         $customer = $this->registeredCustomer();
         $business = Business::factory()->create(['timezone' => 'Europe/Madrid']);
         $service = Service::factory()->for($business)->create(['name' => 'Facial', 'active' => false]);
-        $professional = Professional::factory()->for($business)->create(['display_name' => 'Dra. Laura']);
+        $professional = Professional::factory()->for($business)->create([
+            'display_name' => 'Dra. Laura', 'google_calendar_id' => 'customer-appointment-private@example.test',
+        ]);
         $appointment = Appointment::factory()->for($customer)->for($service)->for($professional)->create([
             'starts_at' => '2026-01-15 10:00:00+00', 'ends_at' => '2026-01-15 11:00:00+00',
         ]);

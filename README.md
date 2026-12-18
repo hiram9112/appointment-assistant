@@ -156,6 +156,13 @@ Consulta [`backend/README.md`](backend/README.md) para la configuración del ent
 
 Consulta [`public-web/README.md`](public-web/README.md) para la instalación y los comandos de desarrollo del frontend.
 
+### Integraciones con n8n
+
+Cuando una instancia remota de n8n necesite acceder al servidor local de Laravel,
+sigue el [procedimiento del túnel SSH inverso de desarrollo](integrations/n8n/README.md#development-ssh-reverse-tunnel).
+La sincronización saliente con Google Calendar y el despliegue previsto en
+producción no requieren ese túnel.
+
 ## Validación
 
 Backend:

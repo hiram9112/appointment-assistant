@@ -85,7 +85,10 @@ class BusinessContextBuilderTest extends TestCase
         $second = Service::factory()->for($business)->create(['active' => true, 'name' => 'B service']);
         $ana = Professional::factory()->for($business)->create(['first_name' => 'Ana', 'last_name' => 'Smith', 'display_name' => null]);
         $duplicate = Professional::factory()->for($business)->create(['first_name' => 'Ana', 'last_name' => 'Smith', 'display_name' => 'Ana Smith']);
-        $display = Professional::factory()->for($business)->create(['first_name' => 'Zoe', 'last_name' => 'Smith', 'display_name' => 'Z.']);
+        $display = Professional::factory()->for($business)->create([
+            'first_name' => 'Zoe', 'last_name' => 'Smith', 'display_name' => 'Z.',
+            'google_calendar_id' => 'ai-context-private@example.test',
+        ]);
         $foreign = Professional::factory()->create();
         $first->professionals()->attach([$display->id, $duplicate->id, $ana->id, $foreign->id]);
         $second->professionals()->attach($ana);

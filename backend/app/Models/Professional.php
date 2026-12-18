@@ -16,9 +16,9 @@ class Professional extends Model
     /** @use HasFactory<ProfessionalFactory> */
     use HasFactory;
 
-    protected $fillable = ['first_name', 'last_name', 'display_name', 'notification_phone'];
+    protected $fillable = ['first_name', 'last_name', 'display_name', 'notification_phone', 'google_calendar_id'];
 
-    protected $hidden = ['notification_phone'];
+    protected $hidden = ['notification_phone', 'google_calendar_id'];
 
     public static function isValidNotificationPhone(mixed $phone): bool
     {
@@ -35,6 +35,22 @@ class Professional extends Model
             }
 
             return $phone;
+        });
+    }
+
+    protected function googleCalendarId(): Attribute
+    {
+        return Attribute::make(set: static function (mixed $calendarId): ?string {
+            if ($calendarId !== null && (! is_string($calendarId)
+                || $calendarId === '' || mb_strlen($calendarId) > 255
+                || strcasecmp($calendarId, 'primary') === 0
+                || preg_match('/[\x00-\x20\x7f]/u', $calendarId) !== 0)) {
+                throw ValidationException::withMessages([
+                    'google_calendar_id' => 'The Google Calendar ID must identify a secondary calendar.',
+                ]);
+            }
+
+            return $calendarId;
         });
     }
 

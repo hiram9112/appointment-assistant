@@ -18,6 +18,7 @@ final class CreateAppointment
         private AppendAppointmentAudit $audit,
         private RecordProfessionalNotifications $notifications,
         private RecordCustomerReminders $reminders,
+        private RecordAppointmentCalendarSync $calendarSync,
     ) {}
 
     /** Actor and source must come from a trusted application caller. */
@@ -63,6 +64,7 @@ final class CreateAppointment
                 $audit = $this->audit->created($appointment, $actorType, $actorId, $source);
                 $this->notifications->handle($business, $audit);
                 $this->reminders->handle($business, $audit, $operationTime);
+                $this->calendarSync->handle($audit);
 
                 return $appointment;
             }, attempts: 3);

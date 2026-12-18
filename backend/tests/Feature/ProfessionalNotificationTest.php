@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Application\Appointment\AppointmentCalendarSyncReady;
+use App\Application\Appointment\AppointmentCalendarSyncState;
 use App\Application\Appointment\CancelAppointment;
 use App\Application\Appointment\CreateAppointment;
 use App\Application\Appointment\CreateAppointmentOutcome;
@@ -27,6 +29,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
@@ -245,6 +248,7 @@ class ProfessionalNotificationTest extends TestCase
         $this->assertSame(RescheduleAppointmentOutcome::InvalidStart, $this->reschedule($business, $appointment, '2027-02-22 10:00 UTC'));
         $this->assertInstanceOf(Appointment::class, $this->reschedule($business, $appointment, self::OriginalStart));
         $this->assertDatabaseCount('appointment_audits', 0);
+        $this->assertDatabaseCount('appointment_calendar_syncs', 0);
 
         $service->update(['buffer_before_minutes' => 3, 'buffer_after_minutes' => 7]);
         $result = $this->reschedule($business, $appointment, self::OriginalStart);
@@ -361,8 +365,36 @@ class ProfessionalNotificationTest extends TestCase
 
         $this->assertDatabaseCount('appointments', 0);
         $this->assertDatabaseCount('appointment_audits', 0);
+        $this->assertDatabaseCount('appointment_calendar_syncs', 0);
         $this->assertDatabaseCount('whatsapp_message_deliveries', 0);
         Queue::assertNotPushed(SendWhatsAppMessage::class);
+    }
+
+    public function test_calendar_readiness_failure_preserves_the_booking_and_professional_notification(): void
+    {
+        [$business, $customer, $service, $professional] = $this->schedule();
+        Queue::fake([SendWhatsAppMessage::class]);
+        Log::spy();
+        $signals = [];
+        Event::listen(AppointmentCalendarSyncReady::class, function (AppointmentCalendarSyncReady $event) use (&$signals): never {
+            $signals[] = [$event->syncId, DB::transactionLevel()];
+
+            throw new RedisException('Simulated Calendar readiness failure');
+        });
+
+        $appointment = $this->create($business, $customer, $service, $professional);
+
+        $this->assertInstanceOf(Appointment::class, $appointment);
+        $this->assertModelExists($appointment);
+        $sync = $appointment->calendarSync()->sole();
+        $this->assertSame($appointment->audits()->sole()->id, $sync->desired_audit_id);
+        $this->assertSame(AppointmentCalendarSyncState::Pending, $sync->state);
+        $this->assertSame([[$sync->id, 0]], $signals);
+        Queue::assertPushedOnce(SendWhatsAppMessage::class);
+        Log::shouldHaveReceived('warning')->once()->with('Appointment Calendar synchronization readiness could not be dispatched.', [
+            'sync_id' => $sync->id,
+            'exception_class' => RedisException::class,
+        ]);
     }
 
     public function test_failure_of_second_reassignment_notification_rolls_back_first_notification_and_appointment_change(): void

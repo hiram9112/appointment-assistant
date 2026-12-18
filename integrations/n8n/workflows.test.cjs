@@ -3,6 +3,7 @@ const test = require('node:test');
 
 const inbound = require('./workflows/whatsapp-inbound.json');
 const outbound = require('./workflows/whatsapp-outbound.json');
+const calendar = require('./workflows/google-calendar-sync.json');
 
 const phone = '100000000000001';
 const sender = 'US.synthetic-participant';
@@ -69,7 +70,7 @@ function validate(body, contentType = 'application/json; charset=utf-8') {
 }
 
 test('exports are inactive, fully connected, and have no credentials or pinned data', () => {
-  for (const workflow of [inbound, outbound]) {
+  for (const workflow of [inbound, outbound, calendar]) {
     assert.equal(workflow.active, false);
     assert.equal(workflow.pinData, undefined);
     const nodeIds = new Set(workflow.nodes.map(({ id }) => id));
@@ -377,5 +378,332 @@ test('only explicit and unambiguous Graph outcomes become accepted or rejected',
     jsonResponse(408, rejection), jsonResponse(503, rejection),
   ]) {
     assert.deepEqual(map(response), { httpStatus: 200, response: { status: 'uncertain' } });
+  }
+});
+
+const calendarId = 'synthetic/calendar%?@group.calendar.google.com';
+const calendarEventId = '1c4123dd491d45a38e9caad52424b717';
+const calendarEtag = '"before"';
+const calendarNow = Date.UTC(2026, 11, 16, 10);
+const managedEvent = {
+  summary: 'Consultation — Synthetic Customer',
+  description: 'Synthetic appointment',
+  start: { dateTime: '2026-12-16T10:00:00+01:00', timeZone: 'Europe/Madrid' },
+  end: { dateTime: '2026-12-16T10:30:00+01:00', timeZone: 'Europe/Madrid' },
+  status: 'confirmed',
+  colorId: '9',
+  transparency: 'opaque',
+  extendedProperties: { private: {
+    owner: 'appointment-assistant', appointment_id: '13', calendar_id: calendarId, event_id: calendarEventId, audit_id: '19',
+  } },
+  reminders: { useDefault: false, overrides: [] },
+  attendees: [],
+};
+const observedEvent = {
+  ...managedEvent, kind: 'calendar#event', id: calendarEventId, etag: '"after"', organizer: { self: true },
+};
+const calendarRequest = (operation) => ({
+  operation_id: attempt, operation, sync_id: '11', audit_id: '19', calendar_id: calendarId,
+  event_id: operation === 'probe_calendar' ? null : calendarEventId,
+  expected_etag: ['update_event', 'delete_event'].includes(operation) ? calendarEtag : null,
+  deadline_at: calendarNow / 1000 + 30,
+  event: ['insert_event', 'update_event'].includes(operation) ? managedEvent : null,
+});
+const calendarClock = class extends Date {
+  static now() { return calendarNow; }
+};
+
+function validateCalendar(body, contentType = 'application/json; charset=utf-8') {
+  return runCode(calendar, 'Validate Calendar request', {
+    $json: { body, headers: { 'content-type': contentType } },
+    Date: calendarClock,
+  }).json;
+}
+
+function calendarLookup(request) {
+  return (name) => {
+    assert.equal(name, 'Validate Calendar request');
+    return { first: () => ({ json: request }) };
+  };
+}
+
+function evaluateCalendarExpression(expression, bindings) {
+  return new Function(...Object.keys(bindings), `return (${expression.slice(3, -2)})`)(...Object.values(bindings));
+}
+
+function normalizeCalendar(operation, $json) {
+  return runCode(calendar, 'Normalize Calendar outcome', {
+    $json,
+    $: calendarLookup(validateCalendar(calendarRequest(operation))),
+    Date: calendarClock,
+  }).json;
+}
+
+function calendarResponse(operation, status, outcome, reason = null, evidence = {}) {
+  return { httpStatus: 200, response: {
+    operation_id: attempt, operation, provider_status: status, outcome, reason, ...evidence,
+  } };
+}
+
+test('Calendar uses one authenticated webhook and one bounded, non-replayable Google request', () => {
+  const webhook = node(calendar, 'Receive Calendar request');
+  assert.equal(webhook.parameters.authentication, 'headerAuth');
+  assert.equal(webhook.parameters.httpMethod, 'POST');
+  assert.equal(webhook.parameters.path, 'appointment-assistant/google-calendar/sync');
+  assert.equal(webhook.parameters.responseMode, 'responseNode');
+  assert.equal(calendar.settings.executionTimeout, 25);
+  assert.equal(calendar.settings.saveExecutionProgress, false);
+  assert.equal(calendar.settings.saveManualExecutions, false);
+  assert.equal(calendar.settings.saveDataErrorExecution, 'none');
+  assert.equal(calendar.settings.saveDataSuccessExecution, 'none');
+  const calls = calendar.nodes.filter(({ type }) => type === 'n8n-nodes-base.httpRequest');
+  assert.equal(calls.length, 1);
+  const [call] = calls;
+  assert.equal(call.parameters.authentication, 'predefinedCredentialType');
+  assert.equal(call.parameters.nodeCredentialType, 'googleCalendarOAuth2Api');
+  assert.equal(call.retryOnFail, false);
+  assert.equal(call.parameters.options.redirect.redirect.followRedirects, false);
+  assert.equal(call.parameters.options.pagination, undefined);
+  assert.equal(call.onError, 'continueRegularOutput');
+  assert.equal(call.parameters.options.response.response.fullResponse, true);
+  assert.equal(call.parameters.options.response.response.neverError, true);
+  assert.equal(call.parameters.sendBody, true);
+  assert.equal(call.parameters.contentType, 'binaryData');
+  const prepare = node(calendar, 'Prepare single-use request body');
+  assert.equal(prepare.type, 'n8n-nodes-base.convertToFile');
+  assert.equal(prepare.parameters.operation, 'toBinary');
+  assert.equal(prepare.parameters.sourceProperty, 'requestBody');
+  assert.equal(prepare.parameters.binaryPropertyName, call.parameters.inputDataFieldName);
+  assert.equal(prepare.parameters.options.mimeType, 'application/json');
+  assert.deepEqual(Object.fromEntries(Object.entries(calendar.connections).map(
+    ([name, { main }]) => [name, main.map((edges) => edges.map(({ node }) => node))],
+  )), {
+    'Receive Calendar request': [['Validate Calendar request']],
+    'Validate Calendar request': [['Valid Calendar request?']],
+    'Valid Calendar request?': [['Prepare single-use request body'], ['Respond to Calendar worker']],
+    'Prepare single-use request body': [['Check Calendar deadline before dispatch']],
+    'Check Calendar deadline before dispatch': [['Within Calendar deadline?']],
+    'Within Calendar deadline?': [['Call Google Calendar once'], ['Respond to Calendar worker']],
+    'Call Google Calendar once': [['Normalize Calendar outcome']],
+    'Normalize Calendar outcome': [['Respond to Calendar worker']],
+  });
+
+  const request = validateCalendar(calendarRequest('delete_event'));
+  const evaluate = (expression, binary, now = calendarNow) => evaluateCalendarExpression(expression, {
+    $binary: binary, $: calendarLookup(request), Date: { now: () => now },
+  });
+  const stored = { requestBody: { id: 'filesystem-v2:synthetic' } };
+  assert.equal(evaluate(call.parameters.url, stored), request.url);
+  assert.equal(evaluate(call.parameters.url, { requestBody: { data: '' } }), '');
+  assert.equal(evaluate(call.parameters.options.timeout, stored), 20000);
+  assert.equal(evaluate(call.parameters.options.timeout, stored, calendarNow + 24000), 5000);
+  assert.deepEqual(JSON.parse(evaluate(call.parameters.jsonHeaders, stored)), request.headers);
+});
+
+test('Calendar returns correlated 408 before dispatch and preserves uncertainty after dispatch', () => {
+  const operation = 'delete_event';
+  const request = validateCalendar(calendarRequest(operation));
+  assert.equal(request.valid, true);
+  const binary = { requestBody: { id: 'filesystem-v2:synthetic' } };
+  const providerCalls = [];
+  const deadlineElapsed = {
+    ...calendarResponse(operation, null, 'rejected', 'deadline_elapsed'),
+    httpStatus: 408,
+  };
+  const $ = calendarLookup(request);
+
+  function runDispatch(beforeBranch, beforeHttp, providerResponse) {
+    const checked = runCode(calendar, 'Check Calendar deadline before dispatch', {
+      $, $input: { item: { json: {}, binary } }, Date: { now: () => calendarNow + beforeBranch },
+    });
+    const condition = node(calendar, 'Within Calendar deadline?').parameters.conditions.conditions[0];
+    const withinDeadline = evaluateCalendarExpression(condition.leftValue, { $json: checked.json });
+    const [branch] = calendar.connections['Within Calendar deadline?'].main[withinDeadline ? 0 : 1];
+    let response = checked.json;
+    if (branch.node === 'Call Google Calendar once') {
+      assert.equal(checked.binary, binary);
+      const call = node(calendar, branch.node);
+      const url = evaluateCalendarExpression(call.parameters.url, {
+        $, $binary: checked.binary, Date: { now: () => calendarNow + beforeHttp },
+      });
+      let output;
+      if (/^https?:\/\//.test(url)) {
+        providerCalls.push(url);
+        output = providerResponse;
+      } else {
+        // Model the pinned HTTP Request 4.5 URL validation, before its network handler.
+        output = { error: `Invalid URL: ${url}. URL must start with "http" or "https".` };
+      }
+      const [normalizer] = calendar.connections[branch.node].main[0];
+      response = runCode(calendar, normalizer.node, {
+        $, $json: output, Date: { now: () => calendarNow + 31000 },
+      }).json;
+    } else {
+      assert.equal(branch.node, 'Respond to Calendar worker');
+    }
+
+    const respond = node(calendar, 'Respond to Calendar worker').parameters;
+    return {
+      httpStatus: evaluateCalendarExpression(respond.options.responseCode, { $json: response }),
+      response: JSON.parse(evaluateCalendarExpression(respond.responseBody, { $json: response })),
+    };
+  }
+
+  assert.deepEqual(runDispatch(30000, 30000), deadlineElapsed);
+  assert.deepEqual(runDispatch(28000, 30000), deadlineElapsed);
+  assert.deepEqual(providerCalls, []);
+
+  assert.deepEqual(runDispatch(28000, 28000, { error: 'timed out' }),
+    calendarResponse(operation, null, 'uncertain', 'provider_unverified'));
+  assert.deepEqual(runDispatch(28000, 28000, jsonResponse(408, { error: { code: 408 } })),
+    calendarResponse(operation, 408, 'uncertain', 'provider_unverified'));
+  assert.deepEqual(providerCalls, [request.url, request.url]);
+});
+
+test('Calendar routing encodes identifiers, inserts the allocated ID, and forwards If-Match only for conditional writes', () => {
+  const methods = {
+    get_event: 'GET', insert_event: 'POST', update_event: 'PATCH', delete_event: 'DELETE', probe_calendar: 'GET',
+  };
+  for (const [operation, method] of Object.entries(methods)) {
+    const request = validateCalendar({ ...calendarRequest(operation), method: 'OPTIONS', url: 'https://other.invalid' });
+    assert.equal(request.valid, true);
+    assert.equal(request.method, method);
+    assert.equal(request.operationId, attempt);
+    const url = new URL(request.url);
+    const exact = ['get_event', 'update_event', 'delete_event'].includes(operation);
+    assert.equal(url.origin, 'https://www.googleapis.com');
+    assert.equal(url.pathname, `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events${exact ? `/${calendarEventId}` : ''}`);
+    assert.equal(request.headers['If-Match'], calendarRequest(operation).expected_etag ?? undefined);
+    assert.equal(url.searchParams.get('sendUpdates'), method === 'GET' ? null : 'none');
+    if (['POST', 'PATCH'].includes(method)) {
+      const body = JSON.parse(Buffer.from(request.requestBody, 'base64'));
+      assert.deepEqual(body, method === 'POST' ? { ...managedEvent, id: calendarEventId } : managedEvent);
+    } else {
+      assert.equal(request.requestBody, '');
+    }
+    if (operation === 'probe_calendar') {
+      assert.deepEqual(Object.fromEntries(url.searchParams), { maxResults: '1', fields: 'kind,accessRole' });
+    }
+  }
+});
+
+test('Calendar rejects invalid or expired operation inputs before Google I/O', () => {
+  const request = calendarRequest('update_event');
+  for (const body of [
+    null, [], {}, { ...request, operation_id: 'other' }, { ...request, operation: '__proto__' },
+    { ...request, sync_id: 11 }, { ...request, audit_id: '0' }, { ...request, audit_id: '20' },
+    { ...request, deadline_at: request.deadline_at + 1 }, { ...request, deadline_at: '1' },
+    ...['', 'PRIMARY', '..', 'calendar\n', '\ud800'].map((calendar_id) => ({ ...request, calendar_id })),
+    ...[null, '', 'abc../', 'ABCDE', 'abcdef\n'].map((event_id) => ({ ...request, event_id })),
+    ...[null, '*', 'W/"weak"', '"x"\r\nInjected: true'].map((expected_etag) => ({ ...request, expected_etag })),
+    { ...request, event: null }, { ...request, event: { ...managedEvent, id: calendarEventId } },
+    { ...request, event: { ...managedEvent, end: managedEvent.start } },
+    { ...request, event: { ...managedEvent, extendedProperties: {} } },
+    { ...request, event: { ...managedEvent, reminders: { useDefault: true } } },
+    { ...request, event: { ...managedEvent, attendees: [{ email: 'synthetic@example.test' }] } },
+    { ...calendarRequest('insert_event'), expected_etag: calendarEtag },
+    { ...calendarRequest('get_event'), event: managedEvent },
+    { ...calendarRequest('probe_calendar'), event_id: calendarEventId },
+    { ...calendarRequest('delete_event'), expected_etag: null },
+  ]) {
+    const rejected = validateCalendar(body);
+    assert.equal(rejected.valid, false, JSON.stringify(body));
+    assert.equal(rejected.httpStatus, 400);
+    assert.equal(rejected.response.reason, 'invalid_request');
+    assert.equal(rejected.url, undefined);
+  }
+  assert.equal(validateCalendar(request, 'text/plain').httpStatus, 400);
+  for (const seconds of [-1, 0, 1]) {
+    assert.deepEqual(validateCalendar({ ...request, deadline_at: calendarNow / 1000 + seconds }), {
+      valid: false, httpStatus: 408, response: {
+        operation_id: attempt, operation: 'update_event', provider_status: null, outcome: 'rejected', reason: 'deadline_elapsed',
+      },
+    });
+  }
+});
+
+test('Calendar returns exact resource evidence and only the accessibility flag from a calendar probe', () => {
+  for (const [operation, status] of [['get_event', 200], ['insert_event', 201], ['update_event', 200]]) {
+    assert.deepEqual(normalizeCalendar(operation, jsonResponse(status, observedEvent)),
+      calendarResponse(operation, status, 'succeeded', null, { event: observedEvent }));
+  }
+  assert.deepEqual(normalizeCalendar('delete_event', { statusCode: 204 }),
+    calendarResponse('delete_event', 204, 'succeeded', null, { removed_event_id: calendarEventId }));
+  const probeBody = { kind: 'calendar#events', accessRole: 'owner', items: [{ summary: 'discarded' }], nextPageToken: 'discarded' };
+  assert.deepEqual(normalizeCalendar('probe_calendar', jsonResponse(200, probeBody)),
+    calendarResponse('probe_calendar', 200, 'succeeded', null, { calendar_accessible: true }));
+  assert.deepEqual(normalizeCalendar('probe_calendar', jsonResponse(200, { ...probeBody, accessRole: 'reader' })),
+    calendarResponse('probe_calendar', 200, 'rejected', 'calendar_not_writable'));
+});
+
+test('Calendar forwards exact GET tombstones with and without ownership evidence', () => {
+  const minimal = { id: calendarEventId, status: 'cancelled' };
+  const privateProperties = { ...minimal, kind: 'calendar#event', extendedProperties: managedEvent.extendedProperties };
+  const owned = { ...privateProperties, organizer: { self: true } };
+  for (const event of [
+    owned, minimal, privateProperties, { ...privateProperties, organizer: {} },
+    { ...privateProperties, organizer: { self: false } },
+  ]) {
+    assert.deepEqual(normalizeCalendar('get_event', jsonResponse(200, event)),
+      calendarResponse('get_event', 200, 'succeeded', null, { event }));
+  }
+  for (const event of [{ ...minimal, id: 'other' }, { ...minimal, kind: 'calendar#events' }]) {
+    assert.deepEqual(normalizeCalendar('get_event', jsonResponse(200, event)),
+      calendarResponse('get_event', 200, 'uncertain', 'provider_unverified'));
+  }
+  for (const operation of ['insert_event', 'update_event']) {
+    assert.deepEqual(normalizeCalendar(operation, jsonResponse(200, { ...owned, etag: '"after"' })),
+      calendarResponse(operation, 200, 'uncertain', 'provider_unverified'));
+  }
+});
+
+test('Calendar distinguishes reason-specific failures from ambiguous outcomes and never treats absence as DELETE success', () => {
+  const googleError = (status, reason) => jsonResponse(status, {
+    error: { code: status, errors: [{ reason }], message: 'do not forward raw diagnostics' },
+  });
+  for (const [operation, status, reason, outcome, normalizedReason] of [
+    ['insert_event', 401, 'authError', 'retryable', 'authentication_refreshed'],
+    ['insert_event', 400, 'badRequest', 'rejected', 'provider_request_rejected'],
+    ['update_event', 403, 'insufficientPermissions', 'rejected', 'permission_denied'],
+    ['update_event', 403, 'userRateLimitExceeded', 'retryable', 'rate_limited'],
+    ['insert_event', 429, 'rateLimitExceeded', 'retryable', 'rate_limited'],
+    ['get_event', 404, 'notFound', 'missing', 'resource_missing'],
+    ['probe_calendar', 404, 'notFound', 'missing', 'resource_missing'],
+    ['delete_event', 404, 'notFound', 'conflict', 'resource_missing'],
+    ['delete_event', 410, 'deleted', 'conflict', 'resource_missing'],
+    ['insert_event', 409, 'duplicate', 'conflict', 'identity_conflict'],
+    ['update_event', 412, 'conditionNotMet', 'conflict', 'etag_conflict'],
+  ]) {
+    assert.deepEqual(normalizeCalendar(operation, googleError(status, reason)),
+      calendarResponse(operation, status, outcome, normalizedReason));
+  }
+  assert.deepEqual(normalizeCalendar('get_event', { error: { failure: { cause: 'credential-invalid' } } }),
+    calendarResponse('get_event', null, 'rejected', 'authentication_failed'));
+
+  for (const [operation, provider] of [
+    ['update_event', { error: 'timed out' }],
+    ['get_event', { statusCode: 200, body: '<html>gateway</html>' }],
+    ['get_event', jsonResponse(200, { ...observedEvent, id: 'other' })],
+    ['update_event', jsonResponse(200, { ...observedEvent, etag: calendarEtag })],
+    ['insert_event', jsonResponse(200, { ...observedEvent, etag: 'missing-quotes' })],
+    ['delete_event', jsonResponse(204, { unexpected: true })],
+    ['delete_event', googleError(404, 'unknownReason')],
+    ['delete_event', googleError(410, 'fullSyncRequired')],
+    ['update_event', googleError(403, 'unknownReason')],
+    ['update_event', googleError(503, 'backendError')],
+    ['get_event', jsonResponse(302, observedEvent)],
+    ['probe_calendar', jsonResponse(200, { kind: 'calendar#events' })],
+  ]) {
+    assert.deepEqual(normalizeCalendar(operation, provider),
+      calendarResponse(operation, provider.statusCode ?? null, 'uncertain', 'provider_unverified'));
+  }
+  const limited = googleError(403, 'rateLimitExceeded');
+  for (const header of ['120', new Date(calendarNow + 120000).toUTCString()]) {
+    assert.deepEqual(normalizeCalendar('insert_event', { ...limited, headers: { 'retry-after': header } }),
+      calendarResponse('insert_event', 403, 'retryable', 'rate_limited', { retry_after_seconds: 120 }));
+  }
+  for (const header of ['-1', '1.5', '99999999999999', ['120', '240'], 'invalid']) {
+    assert.deepEqual(normalizeCalendar('insert_event', { ...limited, headers: { 'retry-after': header } }),
+      calendarResponse('insert_event', 403, 'retryable', 'rate_limited'));
   }
 });

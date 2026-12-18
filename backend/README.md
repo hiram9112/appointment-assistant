@@ -100,19 +100,25 @@ Start the Laravel development server from `backend/`:
 php artisan serve
 ```
 
+For remote n8n access to the local Laravel server, follow the
+[development SSH reverse tunnel procedure](../integrations/n8n/README.md#development-ssh-reverse-tunnel).
+Outbound Calendar synchronization and the intended production deployment do
+not require the tunnel.
+
 ### Redis workers and scheduler
 
 After running the backend migrations, start these processes in separate
 terminals from `backend/`:
 
 ```bash
-composer dev:worker          # Conversation queue (default unless REDIS_QUEUE is set)
-composer dev:whatsapp-worker # whatsapp-delivery queue
-composer dev:scheduler       # Both reconciliation tasks
+composer dev:worker           # Conversation queue (default unless REDIS_QUEUE is set)
+composer dev:whatsapp-worker  # whatsapp-delivery queue
+composer dev:calendar-worker  # calendar-sync queue
+composer dev:scheduler        # Conversation, WhatsApp and Calendar reconciliation
 ```
 
-For WhatsApp, run both workers and follow the [n8n runbook](../integrations/n8n/README.md#local-development-runtime)
-to configure the workflows and development HTTPS tunnel.
+For WhatsApp, run the Conversation and WhatsApp workers and follow the
+[n8n runbook](../integrations/n8n/README.md#import-and-configure) to configure the workflows.
 The [S13 runtime approval](../docs/plans/v1/slices/S13-whatsapp-transport.md#local-runtime-verification)
 covers this development setup and the reconciliation, timeout, claim and retry
 settings below.
@@ -121,7 +127,7 @@ The CLI PHP runtime needs `pdo_pgsql`, `redis`, and `pcntl`. Use the same `.env`
 for inbound processing, the workers, and the scheduler. Keep
 `QUEUE_CONNECTION=redis` and `CACHE_STORE=redis`, and point `DB_*`, `REDIS_HOST`
 and `REDIS_PORT` at the local Compose services. If you set `REDIS_QUEUE`,
-use a name distinct from `whatsapp-delivery` and use the same value across the
+use a name distinct from `whatsapp-delivery` and `calendar-sync` and use the same value across the
 backend processes. For live generation, set `OPENAI_API_KEY` with
 `AI_PROVIDER=openai`; automated tests fake the provider.
 After changing `.env` or backend code, clear any cached configuration
@@ -175,6 +181,83 @@ from PostgreSQL; an expired `sending` claim becomes `uncertain` even if the
 worker may have stopped before calling n8n. The next eligible scan applies
 the persisted retry or uncertainty deadline; the deadlines do not guarantee
 an exact dispatch time.
+
+### Calendar synchronization and recovery
+
+Follow the [n8n Calendar runbook](../integrations/n8n/README.md#google-calendar-synchronization)
+to configure the workflow and Google OAuth credential. Map each participating
+Professional's `google_calendar_id` to the exact secondary calendar ID shown
+in Google Calendar settings. Configure Laravel with the workflow's HTTPS
+Production URL and the matching dedicated token:
+
+```dotenv
+GOOGLE_CALENDAR_SYNC_ENABLED=false
+N8N_GOOGLE_CALENDAR_SYNC_URL=https://n8n.example.invalid/webhook/appointment-assistant/google-calendar/sync
+LARAVEL_TO_N8N_CALENDAR_TOKEN=
+```
+
+Keep the gate off until provider configuration is complete for the target
+environment and the Developer is ready for controlled live verification.
+Disabled or invalid configuration leaves obligations in PostgreSQL without
+using attempts. See the [Calendar verification record](../integrations/n8n/README.md#calendar-verification-record)
+for live results and accepted verification limitations.
+Apply the migrations, reload Laravel configuration and restart long-running
+processes after changing these values. Use `composer dev:calendar-worker` and
+`composer dev:scheduler` in separate terminals; `php artisan schedule:list`
+shows the Calendar scan.
+
+The Calendar Job runs once per queue delivery and has a 240-second timeout.
+Keep that timeout below the shared Redis reservation (`REDIS_QUEUE_RETRY_AFTER`,
+270 seconds), and keep the reservation below the Calendar claim lease
+(`CALENDAR_SYNC_CLAIM_SECONDS`, 300 seconds). A Calendar run allows up to 210
+seconds of execution with a deadline of at most 30 seconds per provider
+operation. The `calendar:sync:scan` scheduler task runs every minute and
+requeues up to `CALENDAR_SYNC_RECONCILIATION_BATCH_SIZE` (100) pending, due or
+expired-claim records. The default budget is three attempts per revision, with
+retry eligibility after 30 seconds and then 120 seconds. Provider retry delays
+are stored separately for the affected Appointment synchronization and remain
+in force across revisions and after the automatic attempt budget is exhausted.
+A scheduler tick and a worker are still needed after the eligibility time.
+Appointments without a configured Professional calendar stay pending;
+cancellation can still clean up a previously known event.
+
+To initialize future confirmed Appointments without synchronization records,
+preview a page first. The command reports missing or inconsistent audits and
+uses the latest persisted audit ID when it matches the confirmed lifecycle
+state. Rerunning the command leaves existing sync records in place. If it
+prints `--after-id`, carry that cursor into the next page; omit the cursor to
+revisit earlier records after investigation.
+
+```bash
+php artisan calendar:sync:initialize --dry-run --limit=100 --no-interaction
+php artisan calendar:sync:initialize --limit=100 --no-interaction
+```
+
+For a Calendar incident, inspect `appointment_calendar_syncs` by
+`appointment_id`. Correlate `desired_audit_id`, `claimed_audit_id`,
+`attempt_count`, `claimed_until`, `next_attempt_at`, `provider_retry_until` and
+`last_error` with the structured Calendar warnings. Transport warnings include
+the operation ID, provider status when known, and a normalized reason. If
+`in_flight_operation` is set, use its operation ID, timing, exact calendar/event
+IDs and expected ETag to investigate the provider result and ownership. Check
+for access failures or external moves before interpreting a missing event.
+An exact cancelled event still needs verified ownership and calendar access.
+A correlated `deadline_elapsed` from pre-dispatch validation is retryable.
+A timeout after possible dispatch, an absent read or an unchanged ETag alone
+cannot settle an uncertain mutation.
+
+Once access or routing is corrected or the provider outcome can be verified,
+reconcile the selected Appointment (replace `123` with its ID):
+
+```bash
+php artisan calendar:sync:reconcile 123 --no-interaction
+```
+
+This also checks already-synchronized records for drift. It respects active
+claims, revision backoff, provider retry delays and provider ownership checks.
+If it still reports an unresolved mutation or an ownership conflict, keep the
+evidence and investigate the exact provider resource. Do not clear the claim or
+the operation descriptor, replay a mutation, or create a replacement manually.
 
 ### Inspect and troubleshoot recovery
 
